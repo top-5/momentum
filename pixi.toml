@@ -45,7 +45,6 @@ nlohmann_json = ">=3.12.0,<4"
 openfbx = ">=0.9,<0.10"
 openusd = ">=25.05,<26"
 openssl = ">=3.5.4,<4"
-pytorch = ">=2.8.0,<3"
 re2 = ">=2025.8.12,<2026"
 spdlog = ">=1.15.3,<2"
 tracy-profiler-client = ">=0.12.2,<0.13"
@@ -535,6 +534,9 @@ dependencies = { python = "3.12.*" }
 [feature.py313]
 dependencies = { python = "3.13.*" }
 
+[feature.cpu-torch]
+dependencies = { pytorch = ">=2.8.0,<3" }
+
 #==============
 # Feature: Rerun SDK versions
 # Separate features for rerun dependencies to allow version switching
@@ -681,9 +683,15 @@ wheel_publish = { cmd = "twine upload --repository pymomentum-gpu dist/pymomentu
 #==============
 
 [environments]
-# CPU environments (includes latest rerun + viser)
+# Seed build environments intentionally omit conda/pixi PyTorch. This lets pip
+# builds link against the active Python environment's CUDA Torch without a CPU
+# libtorch in the pixi prefix shadowing it via linker RPATH.
 py312 = ["py312", "rerun-latest", "viser"]
 py313 = ["py313", "rerun-latest", "viser"]
+
+# CPU Torch environments for upstream-style local Python testing.
+py312-cpu = ["py312", "cpu-torch", "rerun-latest", "viser"]
+py313-cpu = ["py313", "cpu-torch", "rerun-latest", "viser"]
 
 # GPU development environments (requires CUDA on host)
 # Use these for testing GPU features locally
@@ -702,7 +710,7 @@ minimal-build = ["minimal-build", "rerun-latest"]
 
 # Legacy dependencies environments (for internal BUCK build compatibility testing)
 # Uses rerun 0.23.x to match internal build system
-legacy-deps = ["py312", "rerun-legacy", "viser"]
+legacy-deps = ["py312", "cpu-torch", "rerun-legacy", "viser"]
 legacy-deps-py313 = ["py313", "rerun-legacy", "viser"]
 
 # Default environment
