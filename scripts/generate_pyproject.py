@@ -31,7 +31,7 @@ def main():
     )
     parser.add_argument(
         "--torch-max-py312",
-        default="2.9",
+        default="2.10",
         help="Maximum PyTorch version for Python 3.12 (Linux/Windows): <X.X (exclusive)",
     )
     parser.add_argument(
@@ -41,7 +41,7 @@ def main():
     )
     parser.add_argument(
         "--torch-max-py313",
-        default="2.9",
+        default="2.10",
         help="Maximum PyTorch version for Python 3.13 (Linux/Windows): <X.X (exclusive)",
     )
     # macOS PyTorch versions (now matches Linux/Windows as PyTorch 2.8+ is available on PyPI for macOS ARM)
@@ -52,7 +52,7 @@ def main():
     )
     parser.add_argument(
         "--torch-max-py312-macos",
-        default="2.9",
+        default="2.10",
         help="Maximum PyTorch version for Python 3.12 (macOS): <X.X (exclusive)",
     )
     parser.add_argument(
@@ -62,7 +62,7 @@ def main():
     )
     parser.add_argument(
         "--torch-max-py313-macos",
-        default="2.9",
+        default="2.10",
         help="Maximum PyTorch version for Python 3.13 (macOS): <X.X (exclusive)",
     )
     parser.add_argument("--output-dir", default=".", help="Output directory")

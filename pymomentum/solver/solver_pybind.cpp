@@ -36,10 +36,14 @@ PYBIND11_MODULE(solver, m) {
   pybind11::module_::import("torch"); // @dep=//caffe2:torch
   pybind11::module_::import(
       "pymomentum.geometry"); // @dep=fbsource//arvr/libraries/pymomentum:geometry
-  auto solver2 = pybind11::module_::import(
-      "pymomentum.solver2"); // @dep=fbsource//arvr/libraries/pymomentum:solver2
 
-  m.attr("VertexConstraintType") = solver2.attr("VertexConstraintType").attr("Position");
+  py::enum_<momentum::VertexConstraintType>(
+      m, "VertexConstraintType", R"(Types of vertex constraints passed to solveBodyIKProblem().)")
+      .value("Position", momentum::VertexConstraintType::Position)
+      .value("Plane", momentum::VertexConstraintType::Plane)
+      .value("Normal", momentum::VertexConstraintType::Normal)
+      .value("SymmetricNormal", momentum::VertexConstraintType::SymmetricNormal)
+      .export_values();
 
   py::enum_<ErrorFunctionType>(
       m, "ErrorFunctionType", R"(Types of error functions passed to solveBodyIKProblem().)")
@@ -235,7 +239,7 @@ All quaternion parameters use the quaternion order [x, y, z, w], where :math:`q 
       py::arg("orientation_cons_offsets") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_weights") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_targets") = std::optional<at::Tensor>{},
-      py::arg("pose_prior_model") = std::optional<at::Tensor>{},
+      py::arg("pose_prior_model") = py::none(),
       py::arg("motion_targets") = std::optional<at::Tensor>{},
       py::arg("motion_weights") = std::optional<at::Tensor>{},
       py::arg("projection_cons_projections") = std::optional<at::Tensor>{},
@@ -285,7 +289,7 @@ For details on the arguments, see :py:func:`solve_ik`.
       py::arg("orientation_cons_offsets") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_weights") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_targets") = std::optional<at::Tensor>{},
-      py::arg("pose_prior_model") = std::optional<at::Tensor>{},
+      py::arg("pose_prior_model") = py::none(),
       py::arg("motion_targets") = std::optional<at::Tensor>{},
       py::arg("motion_weights") = std::optional<at::Tensor>{},
       py::arg("projection_cons_projections") = std::optional<at::Tensor>{},
@@ -332,7 +336,7 @@ For details on the arguments, see :py:func:`solve_ik`.
       py::arg("orientation_cons_offsets") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_weights") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_targets") = std::optional<at::Tensor>{},
-      py::arg("pose_prior_model") = std::optional<at::Tensor>{},
+      py::arg("pose_prior_model") = py::none(),
       py::arg("motion_targets") = std::optional<at::Tensor>{},
       py::arg("motion_weights") = std::optional<at::Tensor>{},
       py::arg("projection_cons_projections") = std::optional<at::Tensor>{},
@@ -392,7 +396,7 @@ For details on the arguments, see :py:func:`solve_ik`.
       py::arg("orientation_cons_offsets") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_weights") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_targets") = std::optional<at::Tensor>{},
-      py::arg("pose_prior_model") = std::optional<at::Tensor>{},
+      py::arg("pose_prior_model") = py::none(),
       py::arg("motion_targets") = std::optional<at::Tensor>{},
       py::arg("motion_weights") = std::optional<at::Tensor>{},
       py::arg("projection_cons_projections") = std::optional<at::Tensor>{},
@@ -452,7 +456,7 @@ This is to prevent confusing ambiguities in whether you meant sharing across the
       py::arg("orientation_cons_offsets") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_weights") = std::optional<at::Tensor>{},
       py::arg("orientation_cons_targets") = std::optional<at::Tensor>{},
-      py::arg("pose_prior_model") = std::optional<at::Tensor>{},
+      py::arg("pose_prior_model") = py::none(),
       py::arg("motion_targets") = std::optional<at::Tensor>{},
       py::arg("motion_weights") = std::optional<at::Tensor>{},
       py::arg("projection_cons_projections") = std::optional<at::Tensor>{},
