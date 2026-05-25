@@ -5,6 +5,7 @@
 
 backend_core_sources = [
     "backend/__init__.py",
+    "backend/skel_state_torch.py",
     "backend/torch_quaternion.py",
 ]
 
