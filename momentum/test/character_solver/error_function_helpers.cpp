@@ -50,23 +50,23 @@ Eigen::VectorX<T> computeNumericalGradient(
     const ParameterTransformT<T>& transform,
     SkeletonStateT<T>& state,
     MeshStateT<T>& meshState) {
-  constexpr T stepSize = kFiniteDiffStepSize;
+  constexpr double stepSize = kFiniteDiffStepSize;
   Eigen::VectorX<T> gradient = Eigen::VectorX<T>::Zero(transform.numAllModelParameters());
   for (auto p = 0; p < transform.numAllModelParameters(); p++) {
     ModelParametersT<T> parameters = referenceParameters;
-    parameters(p) = referenceParameters(p) - stepSize;
+    parameters(p) = referenceParameters(p) - static_cast<T>(stepSize);
     state.set(transform.apply(parameters), character.skeleton);
     if (errorFunction->needsMesh()) {
       meshState.update(parameters, state, character);
     }
-    const T h_1 = errorFunction->getError(parameters, state, meshState);
-    parameters(p) = referenceParameters(p) + stepSize;
+    const double h_1 = errorFunction->getError(parameters, state, meshState);
+    parameters(p) = referenceParameters(p) + static_cast<T>(stepSize);
     state.set(transform.apply(parameters), character.skeleton);
     if (errorFunction->needsMesh()) {
       meshState.update(parameters, state, character);
     }
-    const T h1 = errorFunction->getError(parameters, state, meshState);
-    gradient(p) = (h1 - h_1) / (2.0 * stepSize);
+    const double h1 = errorFunction->getError(parameters, state, meshState);
+    gradient(p) = static_cast<T>((h1 - h_1) / (2.0 * stepSize));
   }
   return gradient;
 }
