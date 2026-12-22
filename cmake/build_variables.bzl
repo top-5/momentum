@@ -14,6 +14,7 @@ common_public_headers = [
     "common/fwd.h",
     "common/log_channel.h",
     "common/log.h",
+    "common/maybe_atomic.h",
     "common/memory.h",
     "common/profile.h",
     "common/string.h",
@@ -29,6 +30,15 @@ common_test_sources = [
     "test/common/exception_test.cpp",
     "test/common/log_test.cpp",
     "test/common/string_test.cpp",
+]
+
+parallel_public_headers = [
+    "common/parallel.h",
+]
+
+parallel_test_sources = [
+    "test/common/maybe_atomic_test.cpp",
+    "test/common/parallel_test.cpp",
 ]
 
 progress_bar_public_headers = [
@@ -73,16 +83,19 @@ fmt_eigen_public_headers = [
 
 online_qr_public_headers = [
     "math/online_householder_qr.h",
-    "math/resizeable_matrix.h",
+    "math/scratch_matrix.h",
     "math/span_compat.h",
+    "math/sparse_online_householder_qr.h",
 ]
 
 online_qr_sources = [
     "math/online_householder_qr.cpp",
+    "math/sparse_online_householder_qr.cpp",
 ]
 
 online_qr_test_sources = [
     "test/math/online_qr_test.cpp",
+    "test/math/sparse_online_qr_test.cpp",
 ]
 
 math_public_headers = [
@@ -95,6 +108,7 @@ math_public_headers = [
     "math/mppca.h",
     "math/random-inl.h",
     "math/random.h",
+    "math/support_polygon.h",
     "math/transform.h",
     "math/types.h",
     "math/utility.h",
@@ -106,6 +120,7 @@ math_sources = [
     "math/intersection.cpp",
     "math/mesh.cpp",
     "math/mppca.cpp",
+    "math/support_polygon.cpp",
     "math/transform.cpp",
     "math/utility.cpp",
 ]
@@ -118,6 +133,7 @@ math_test_sources = [
     "test/math/mppca_test.cpp",
     "test/math/random_test.cpp",
     "test/math/rotation_fitting_test.cpp",
+    "test/math/support_polygon_test.cpp",
     "test/math/transform_test.cpp",
     "test/math/utility_test.cpp",
 ]
@@ -150,27 +166,50 @@ solver_public_headers = [
     "solver/fwd.h",
     "solver/gauss_newton_solver.h",
     "solver/gauss_newton_solver_sparse.h",
+    "solver/jtj_accumulator.h",
     "solver/solver_function.h",
     "solver/solver.h",
     "solver/subset_gauss_newton_solver.h",
     "solver/gradient_descent_solver.h",
+    "solver/gauss_newton_solver_qr.h",
+    "solver/online_qr_accumulation.h",
+    "solver/trust_region_qr.h",
 ]
 
 solver_sources = [
     "solver/gauss_newton_solver.cpp",
     "solver/gauss_newton_solver_sparse.cpp",
+    "solver/jtj_accumulator.cpp",
     "solver/solver_function.cpp",
     "solver/solver.cpp",
     "solver/subset_gauss_newton_solver.cpp",
     "solver/gradient_descent_solver.cpp",
+    "solver/gauss_newton_solver_qr.cpp",
+    "solver/online_qr_accumulation.cpp",
+    "solver/trust_region_qr.cpp",
 ]
 
 solver_test_sources = [
     "test/solver/gauss_newton_solver_test.cpp",
     "test/solver/gradient_descent_solver_test.cpp",
+    "test/solver/jtj_accumulator_test.cpp",
+    "test/solver/online_qr_accumulation_test.cpp",
     "test/solver/solver_function_test.cpp",
     "test/solver/solver_test.cpp",
     "test/solver/subset_gauss_newton_solver_test.cpp",
+    "test/solver/trust_region_qr_test.cpp",
+]
+
+# Built as its own CMake test; see the solver_test TODO in CMakeLists.txt.
+gauss_newton_solver_test_sources = [
+    "test/solver/gauss_newton_solver_test.cpp",
+    "test/solver/jtj_accumulator_test.cpp",
+]
+
+# Built as its own CMake test; see the solver_test TODO in CMakeLists.txt.
+trust_region_qr_test_sources = [
+    "test/solver/online_qr_accumulation_test.cpp",
+    "test/solver/trust_region_qr_test.cpp",
 ]
 
 skeleton_public_headers = [
@@ -227,6 +266,7 @@ character_sources = [
     "character/inverse_parameter_transform.cpp",
     "character/linear_skinning.cpp",
     "character/locator_state.cpp",
+    "character/marker.cpp",
     "character/mesh_state.cpp",
     "character/pose_shape.cpp",
     "character/skin_weights.cpp",
@@ -249,6 +289,7 @@ character_test_sources = [
     "test/character/linear_skinning_test.cpp",
     "test/character/locator_test.cpp",
     "test/character/locator_state_test.cpp",
+    "test/character/marker_test.cpp",
     "test/character/mesh_reduction_test.cpp",
     "test/character/parameter_limits_test.cpp",
     "test/character/parameter_transform_test.cpp",
@@ -275,7 +316,6 @@ character_solver_public_headers = [
     "character_solver/fixed_axis_error_function.h",
     "character_solver/floor_error_function.h",
     "character_solver/fwd.h",
-    "character_solver/gauss_newton_solver_qr.h",
     "character_solver/height_error_function.h",
     "character_solver/joint_error_function-inl.h",
     "character_solver/joint_error_function.h",
@@ -286,12 +326,15 @@ character_solver_public_headers = [
     "character_solver/model_parameters_error_function.h",
     "character_solver/normal_error_function.h",
     "character_solver/orientation_error_function.h",
+    "character_solver/plane_collision_error_function.h",
+    "character_solver/plane_collision_query.h",
     "character_solver/plane_error_function.h",
     "character_solver/point_triangle_vertex_error_function.h",
     "character_solver/pose_prior_error_function.h",
     "character_solver/position_error_function.h",
     "character_solver/projection_error_function.h",
     "character_solver/sdf_collision_error_function.h",
+    "character_solver/sdf_collision_utility.h",
     "character_solver/skeleton_derivative.h",
     "character_solver/skeleton_error_function.h",
     "character_solver/skeleton_solver_function.h",
@@ -299,8 +342,8 @@ character_solver_public_headers = [
     "character_solver/skinned_locator_triangle_error_function.h",
     "character_solver/skinning_weight_iterator.h",
     "character_solver/state_error_function.h",
+    "character_solver/support_contacts.h",
     "character_solver/transform_pose.h",
-    "character_solver/trust_region_qr.h",
     "character_solver/vertex_error_function.h",
     "character_solver/vertex_normal_error_function.h",
     "character_solver/vertex_plane_error_function.h",
@@ -322,7 +365,6 @@ character_solver_sources = [
     "character_solver/error_function_types.cpp",
     "character_solver/fixed_axis_error_function.cpp",
     "character_solver/floor_error_function.cpp",
-    "character_solver/gauss_newton_solver_qr.cpp",
     "character_solver/height_error_function.cpp",
     "character_solver/joint_to_joint_distance_error_function.cpp",
     "character_solver/joint_to_joint_orientation_error_function.cpp",
@@ -331,6 +373,8 @@ character_solver_sources = [
     "character_solver/model_parameters_error_function.cpp",
     "character_solver/normal_error_function.cpp",
     "character_solver/orientation_error_function.cpp",
+    "character_solver/plane_collision_error_function.cpp",
+    "character_solver/plane_collision_query.cpp",
     "character_solver/plane_error_function.cpp",
     "character_solver/point_triangle_vertex_error_function.cpp",
     "character_solver/pose_prior_error_function.cpp",
@@ -343,8 +387,8 @@ character_solver_sources = [
     "character_solver/skinned_locator_triangle_error_function.cpp",
     "character_solver/skinning_weight_iterator.cpp",
     "character_solver/state_error_function.cpp",
+    "character_solver/support_contacts.cpp",
     "character_solver/transform_pose.cpp",
-    "character_solver/trust_region_qr.cpp",
     "character_solver/vertex_error_function.cpp",
     "character_solver/vertex_normal_error_function.cpp",
     "character_solver/vertex_plane_error_function.cpp",
@@ -369,9 +413,11 @@ character_solver_test_sources = [
     "test/character_solver/joint_to_joint_distance_error_function_test.cpp",
     "test/character_solver/joint_to_joint_orientation_error_function_test.cpp",
     "test/character_solver/joint_to_joint_position_error_function_test.cpp",
+    "test/character_solver/limit_error_function_loss_test.cpp",
     "test/character_solver/limit_error_function_test.cpp",
     "test/character_solver/normal_error_function_test.cpp",
     "test/character_solver/orientation_error_function_test.cpp",
+    "test/character_solver/plane_collision_error_function_test.cpp",
     "test/character_solver/plane_error_function_test.cpp",
     "test/character_solver/point_triangle_vertex_error_function_test.cpp",
     "test/character_solver/position_error_function_test.cpp",
@@ -380,6 +426,7 @@ character_solver_test_sources = [
     "test/character_solver/skinned_locator_error_function_test.cpp",
     "test/character_solver/solver_test.cpp",
     "test/character_solver/state_error_function_test.cpp",
+    "test/character_solver/support_contacts_test.cpp",
     "test/character_solver/vertex_normal_error_function_test.cpp",
     "test/character_solver/vertex_plane_error_function_test.cpp",
     "test/character_solver/vertex_position_error_function_test.cpp",
@@ -391,7 +438,6 @@ character_solver_test_sources = [
 character_solver_simd_public_headers = [
     "character_solver_simd/fwd.h",
     "character_solver_simd/simd_aim_error_function.h",
-    "character_solver_simd/simd_collision_error_function.h",
     "character_solver_simd/simd_constraints_base.h",
     "character_solver_simd/simd_distance_error_function.h",
     "character_solver_simd/simd_fixed_axis_error_function.h",
@@ -407,7 +453,6 @@ character_solver_simd_public_headers = [
 
 character_solver_simd_sources = [
     "character_solver_simd/simd_aim_error_function.cpp",
-    "character_solver_simd/simd_collision_error_function.cpp",
     "character_solver_simd/simd_distance_error_function.cpp",
     "character_solver_simd/simd_fixed_axis_error_function.cpp",
     "character_solver_simd/simd_joint_to_joint_distance_error_function.cpp",
@@ -421,7 +466,6 @@ character_solver_simd_sources = [
 
 character_solver_simd_test_sources = [
     "test/character_solver_simd/simd_aim_error_function_test.cpp",
-    "test/character_solver_simd/simd_collision_error_function_test.cpp",
     "test/character_solver_simd/simd_distance_error_function_test.cpp",
     "test/character_solver_simd/simd_fixed_axis_error_function_test.cpp",
     "test/character_solver_simd/simd_joint_to_joint_distance_error_function_test.cpp",
@@ -438,9 +482,13 @@ character_sequence_solver_public_headers = [
     "character_sequence_solver/finite_difference_sequence_error_function.h",
     "character_sequence_solver/fwd.h",
     "character_sequence_solver/jerk_sequence_error_function.h",
+    "character_sequence_solver/joint_to_joint_sequence_error_function.h",
+    "character_sequence_solver/model_parameters_difference_sequence_error_function.h",
     "character_sequence_solver/model_parameters_sequence_error_function.h",
     "character_sequence_solver/multipose_solver_function.h",
     "character_sequence_solver/multipose_solver.h",
+    "character_sequence_solver/position_sequence_error_function.h",
+    "character_sequence_solver/sdf_collision_sequence_error_function.h",
     "character_sequence_solver/sequence_error_function.h",
     "character_sequence_solver/sequence_cholesky_solver.h",
     "character_sequence_solver/sequence_solver_base.h",
@@ -455,9 +503,13 @@ character_sequence_solver_sources = [
     "character_sequence_solver/acceleration_sequence_error_function.cpp",
     "character_sequence_solver/finite_difference_sequence_error_function.cpp",
     "character_sequence_solver/jerk_sequence_error_function.cpp",
+    "character_sequence_solver/joint_to_joint_sequence_error_function.cpp",
+    "character_sequence_solver/model_parameters_difference_sequence_error_function.cpp",
     "character_sequence_solver/model_parameters_sequence_error_function.cpp",
     "character_sequence_solver/multipose_solver_function.cpp",
     "character_sequence_solver/multipose_solver.cpp",
+    "character_sequence_solver/position_sequence_error_function.cpp",
+    "character_sequence_solver/sdf_collision_sequence_error_function.cpp",
     "character_sequence_solver/sequence_cholesky_solver.cpp",
     "character_sequence_solver/sequence_solver_function.cpp",
     "character_sequence_solver/sequence_solver.cpp",
@@ -511,10 +563,13 @@ diff_ik_test_sources = [
 
 io_common_public_headers = [
     "io/common/gsl_utils.h",
+    "io/common/name_utils.h",
+    "io/common/stable_sort_order.h",
     "io/common/stream_utils.h",
 ]
 
 io_common_sources = [
+    "io/common/stable_sort_order.cpp",
     "io/common/stream_utils.cpp",
 ]
 
@@ -527,6 +582,9 @@ io_json_utils_sources = [
 ]
 
 io_common_test_sources = [
+    "test/io/common/json_utils_test.cpp",
+    "test/io/common/name_utils_test.cpp",
+    "test/io/common/stable_sort_order_test.cpp",
     "test/io/common/stream_utils_test.cpp",
 ]
 
@@ -581,16 +639,17 @@ io_fbx_public_headers = [
 io_fbx_private_headers = [
     "io/fbx/fbx_io_internal.h",
     "io/fbx/fbx_memory_stream.h",
-    "io/fbx/openfbx_loader.h",
+    "io/fbx/marker_property_names.h",
     "io/fbx/polygon_data.h",
+    "io/fbx/ufbx_loader.h",
 ]
 
 io_fbx_sources = [
     "io/fbx/fbx_builder.cpp",
     "io/fbx/fbx_io.cpp",
     "io/fbx/fbx_memory_stream.cpp",
-    "io/fbx/openfbx_loader.cpp",
     "io/fbx/polygon_data.cpp",
+    "io/fbx/ufbx_loader.cpp",
 ]
 
 io_fbx_test_sources = [
@@ -610,6 +669,7 @@ io_gltf_private_headers = [
     "io/gltf/gltf_skeleton_io.h",
     "io/gltf/utils/accessor_utils.h",
     "io/gltf/utils/coordinate_utils.h",
+    "io/gltf/utils/momentum_extension.h",
 ]
 
 io_gltf_sources = [
@@ -622,6 +682,10 @@ io_gltf_sources = [
 
 io_gltf_test_sources = [
     "test/io/io_gltf_test.cpp",
+]
+
+io_gltf_mesh_test_sources = [
+    "test/io/io_gltf_mesh_test.cpp",
 ]
 
 io_usd_public_headers = [
@@ -656,6 +720,10 @@ io_urdf_public_headers = [
     "io/urdf/urdf_mesh_io.h",
 ]
 
+io_urdf_private_headers = [
+    "io/urdf/urdf_headers.h",
+]
+
 io_urdf_sources = [
     "io/urdf/urdf_io.cpp",
     "io/urdf/urdf_mesh_io.cpp",
@@ -675,6 +743,18 @@ io_legacy_json_sources = [
 
 io_legacy_json_test_sources = [
     "test/io/io_legacy_json_test.cpp",
+]
+
+io_obj_public_headers = [
+    "io/obj/obj_io.h",
+]
+
+io_obj_sources = [
+    "io/obj/obj_io.cpp",
+]
+
+io_obj_test_sources = [
+    "test/io/io_obj_test.cpp",
 ]
 
 io_bvh_public_headers = [
@@ -850,10 +930,22 @@ rerun_sources = [
     "gui/rerun/logging_redirect.cpp",
 ]
 
+rerun_sink_public_headers = [
+    "gui/rerun/rerun_sink.h",
+]
+
+rerun_sink_sources = [
+    "gui/rerun/rerun_sink.cpp",
+]
+
 rerun_test_sources = [
     "test/gui/rerun/eigen_adapters_test.cpp",
     "test/gui/rerun/logger_test.cpp",
     "test/gui/rerun/rerun_compat_test.cpp",
+]
+
+rerun_sink_test_sources = [
+    "test/gui/rerun/rerun_sink_test.cpp",
 ]
 
 #==========
@@ -866,6 +958,9 @@ hello_world_sources = [
 
 convert_model_sources = [
     "examples/convert_model/convert_model.cpp",
+]
+
+convert_model_helpers_sources = [
     "examples/convert_model/convert_model_helpers.cpp",
 ]
 
@@ -873,9 +968,28 @@ convert_model_headers = [
     "examples/convert_model/convert_model_helpers.h",
 ]
 
+export_rig_sources = [
+    "examples/convert_model/export_rig.cpp",
+]
+
+apply_motion_sources = [
+    "examples/convert_model/apply_motion.cpp",
+]
+
+split_characters_sources = [
+    "examples/convert_model/split_characters.cpp",
+]
+
+combine_characters_sources = [
+    "examples/convert_model/combine_characters.cpp",
+]
+
+convert_model_test_headers = [
+    "examples/convert_model/convert_model_test_helpers.h",
+]
+
 convert_model_test_sources = [
     "examples/convert_model/convert_model_test.cpp",
-    "examples/convert_model/convert_model_helpers.cpp",
 ]
 
 convert_model_integration_test_sources = [
@@ -924,6 +1038,23 @@ process_markers_app_sources = [
 
 refine_motion_sources = [
     "examples/refine_motion/refine_motion.cpp",
+]
+
+rasterizer_cuda_private_headers = [
+    "rasterizer/cuda_rasterizer_kernels.cuh",
+]
+
+rasterizer_cuda_public_headers = [
+    "rasterizer/cuda_rasterizer.h",
+]
+
+rasterizer_cuda_sources = [
+    "rasterizer/cuda_rasterizer.cpp",
+    "rasterizer/cuda_rasterizer.cu",
+]
+
+rasterizer_cuda_test_sources = [
+    "test/rasterizer/test_cuda_rasterizer.cpp",
 ]
 
 rasterizer_public_headers = [

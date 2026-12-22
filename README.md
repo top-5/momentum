@@ -32,31 +32,49 @@ numerical optimization solvers to apply human motion in various applications.
 
 Pre-built binaries are available for Windows, macOS, and Linux:
 
+Install full conda/pixi packages -- recommended
 ```bash
-# Python (Conda/Pixi) - Recommended
-pixi add pymomentum             # Auto-detects GPU/CPU
+# Install full python package from pixi, including modules with cpp torch dependencies
+pixi add pymomentum
+
+# Install full python package from conda, including modules with cpp torch dependencies
 conda install -c conda-forge pymomentum
 
-# C++ (Conda/Pixi)
+# Install cpp momentum package from pixi, including modules with cpp torch dependencies
 pixi add momentum-cpp
-conda install -c conda-forge momentum-cpp
 
-# Python (PyPI) - Experimental ⚠️
-pip install pymomentum-cpu      # CPU version
-pip install pymomentum-gpu      # GPU version with CUDA
+# Install cpp momentum package from conda, including modules with cpp torch dependencies
+conda install -c conda-forge momentum-cpp
 ```
+
+Install PyPI wheels -- these are experimental ⚠️
+```bash
+# Install the NumPy/native core and pure-Python Torch helpers (requires torch>=1.13)
+pip install pymomentum-core
+
+# Install core package with optional visualization helpers
+pip install "pymomentum-core[viser,rerun]"
+
+# Add diff_geometry and differentiable solvers for CPU PyTorch
+pip install pymomentum-cpu
+
+# Install full package including diff_geometry and differentiable solver modules, linked against CUDA PyTorch
+pip install "torch>=2.8,<2.9" --index-url https://download.pytorch.org/whl/cu129
+pip install pymomentum-gpu
+```
+
+The same layered packages are available from conda-forge. `pymomentum` remains a
+compatibility package that installs the CPU or GPU stack selected by the solver.
+
+The `pymomentum-core` package owns the NumPy/native modules and pure-Python
+Torch helpers, including `pymomentum.torch.character`. It requires
+`torch>=1.13` with no upper bound. `pymomentum-cpu` and `pymomentum-gpu` are
+mutually exclusive add-ons: each installs the compiled `diff_geometry` and
+`solver` modules and depends on a compatible `pymomentum-core` release.
 
 > ⚠️ **PyPI support is experimental.** For the most stable experience, we recommend using Conda or Pixi.
 
 **📦 Browse packages:** [conda-forge](https://anaconda.org/conda-forge/momentum) • [prefix.dev](https://prefix.dev/channels/conda-forge/packages/momentum) • [PyPI](https://pypi.org/search/?q=pymomentum)
-
-### Quick Example
-
-```bash
-# Install and run
-conda install -c conda-forge pymomentum
-python -c "import pymomentum.geometry as geom; print(dir(geom))"
-```
 
 ### Building from Source
 

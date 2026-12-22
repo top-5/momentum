@@ -9,6 +9,8 @@ import unittest
 
 import numpy as np
 import numpy.typing as npt
+import pymomentum.axel as axel  # @manual=:axel
+import pymomentum.camera as pym_camera  # @manual=:camera
 import pymomentum.geometry as pym_geometry  # @manual=:geometry
 import pymomentum.geometry_test_utils as pym_test_utils  # @manual=:geometry_test_utils
 import pymomentum.quaternion_np as pym_quaternion
@@ -20,7 +22,116 @@ def _normalize_vec(vec: npt.NDArray) -> npt.NDArray:
     return vec / np.linalg.norm(vec)
 
 
+def _sphere_sdf(radius: float, resolution: int = 16) -> axel.SignedDistanceField:
+    """A sphere SDF of the given radius centered at the local origin."""
+    half = 1.5 * radius
+    bounds = axel.BoundingBox(
+        np.array([-half] * 3, dtype=np.float32),
+        np.array([half] * 3, dtype=np.float32),
+    )
+    sdf = axel.SignedDistanceField(bounds, np.array([resolution] * 3, dtype=np.int32))
+    sdf_view = np.asarray(sdf)
+    for k in range(resolution):
+        for j in range(resolution):
+            for i in range(resolution):
+                world = sdf.grid_to_world(
+                    np.array([float(i), float(j), float(k)], dtype=np.float32)
+                )
+                sdf_view[i, j, k] = float(np.linalg.norm(world)) - radius
+    return sdf
+
+
+def _deepest_penetration(
+    character: pym_geometry.Character,
+    params_a: npt.NDArray,
+    params_b: npt.NDArray,
+    vertex_index: int,
+    center: npt.NDArray,
+    radius: float,
+) -> float:
+    """Greatest penetration of a vertex's swept (frame A -> frame B) segment into a sphere."""
+    ss_a = pym_geometry.model_parameters_to_skeleton_state(character, params_a)
+    ss_b = pym_geometry.model_parameters_to_skeleton_state(character, params_b)
+    pa = np.asarray(character.skin_points(ss_a))[vertex_index, :3]
+    pb = np.asarray(character.skin_points(ss_b))[vertex_index, :3]
+    deepest = 0.0
+    for s in np.linspace(0.0, 1.0, 65):
+        p = (1.0 - s) * pa + s * pb
+        deepest = max(deepest, radius - float(np.linalg.norm(p - center)))
+    return deepest
+
+
 class TestSolver(unittest.TestCase):
+    def test_sdf_collision_sequence_error_function(self) -> None:
+        """The swept SDF collision sequence error function is constructible from Python,
+        integrates with the sequence solver, and pulls a vertex back out of a collider it
+        would otherwise tunnel through between two frames."""
+        character = pym_test_utils.create_test_character(num_joints=4)
+        n_params = character.parameter_transform.size
+        vi = 0
+
+        np.random.seed(7)
+        params0 = (0.3 * np.random.rand(n_params)).astype(np.float32)
+        params1 = (0.3 * np.random.rand(n_params)).astype(np.float32)
+
+        ss0 = pym_geometry.model_parameters_to_skeleton_state(character, params0)
+        ss1 = pym_geometry.model_parameters_to_skeleton_state(character, params1)
+        p0 = np.asarray(character.skin_points(ss0))[vi, :3]
+        p1 = np.asarray(character.skin_points(ss1))[vi, :3]
+        dist = float(np.linalg.norm(p1 - p0))
+        self.assertGreater(dist, 0.1)
+
+        radius = 0.35 * dist
+        seg = p1 - p0
+        perp = np.cross(seg, np.array([1.0, 0.0, 0.0]))
+        if np.linalg.norm(perp) < 1e-9:
+            perp = np.cross(seg, np.array([0.0, 1.0, 0.0]))
+        perp = perp / np.linalg.norm(perp)
+        # Place the sphere just off the swept axis so the segment tunnels through it.
+        center = (0.5 * (p0 + p1) + perp * (0.4 * radius)).astype(np.float32)
+
+        collider = pym_geometry.SDFCollider(
+            parent=-1, sdf=_sphere_sdf(radius), translation=center
+        )
+
+        # Binding sanity: constructs from a Python list of colliders and exposes properties.
+        err = pym_solver2.SDFCollisionSequenceErrorFunction(
+            character, [collider], participating_vertices=[vi], weight=1e4
+        )
+        self.assertAlmostEqual(err.weight, 1e4)
+        self.assertEqual(err.character.skeleton.size, character.skeleton.size)
+
+        # The straight sweep from params0 to params1 tunnels through the collider.
+        init_penetration = _deepest_penetration(
+            character, params0, params1, vi, center, radius
+        )
+        self.assertGreater(init_penetration, 0.0)
+
+        # Pin frame 0 firmly and frame 1 loosely toward the tunneling pose, then let the
+        # (strong) collision term resolve the sweep.
+        solver_function = pym_solver2.SequenceSolverFunction(character, 2)
+        pin0 = pym_solver2.ModelParametersErrorFunction(character)
+        pin0.set_target_parameters(params0, 1e3 * np.ones(n_params, dtype=np.float32))
+        solver_function.add_error_function(0, pin0)
+        pin1 = pym_solver2.ModelParametersErrorFunction(character)
+        pin1.set_target_parameters(params1, 1e-2 * np.ones(n_params, dtype=np.float32))
+        solver_function.add_error_function(1, pin1)
+        solver_function.add_sequence_error_function(0, err)
+
+        solver_options = pym_solver2.SequenceSolverOptions()
+        solver_options.max_iterations = 50
+        solver_options.regularization = 1e-5
+        model_params_init = np.stack([params0, params1]).astype(np.float32)
+        solved = pym_solver2.solve_sequence(
+            solver_function, model_params_init, solver_options
+        )
+
+        # The collision term should have pulled the swept vertex out, reducing penetration.
+        solved_penetration = _deepest_penetration(
+            character, solved[0], solved[1], vi, center, radius
+        )
+        self.assertLess(solved_penetration, init_penetration)
+
     def test_ik_basic(self) -> None:
         """Test solve_ik() with just position constraints."""
 
@@ -85,11 +196,49 @@ class TestSolver(unittest.TestCase):
         # make sure it's deterministic:
         per_iter_errors_prev = solver.per_iteration_errors
         model_params_final = solver.solve(model_params_init)
-        assert solver.per_iteration_errors == per_iter_errors_prev
+        self.assertEqual(solver.per_iteration_errors, per_iter_errors_prev)
 
         # delete constraints and ensure they're empty
         pos_error.clear_constraints()
         self.assertTrue(len(pos_error.constraints) == 0)
+
+    def test_trust_region_qr(self) -> None:
+        """TrustRegionQR solves an IK problem to the target pose."""
+
+        character = pym_test_utils.create_test_character(num_joints=4)
+        n_joints = character.skeleton.size
+        n_params = character.parameter_transform.size
+
+        np.random.seed(42)
+        model_params_init = np.zeros(n_params, dtype=np.float32)
+        model_params_target = (0.5 * np.random.rand(n_params)).astype(np.float32)
+        skel_state_target = pym_geometry.model_parameters_to_skeleton_state(
+            character, model_params_target
+        )
+
+        pos_error = pym_solver2.PositionErrorFunction(character)
+        pos_error.add_constraints(
+            parent=np.arange(n_joints), target=skel_state_target[:, :3]
+        )
+        solver_function = pym_solver2.SkeletonSolverFunction(character, [pos_error])
+
+        solver_options = pym_solver2.TrustRegionQROptions()
+        solver_options.max_iterations = 200
+        solver_options.trust_region_radius = 0.5
+        self.assertIn("trust_region_radius=0.5", repr(solver_options))
+
+        solver = pym_solver2.TrustRegionQR(solver_function, solver_options)
+        model_params_final = solver.solve(model_params_init)
+        skel_state_final = pym_geometry.model_parameters_to_skeleton_state(
+            character, model_params_final
+        )
+
+        self.assertTrue(
+            np.allclose(
+                skel_state_final[:, :3], skel_state_target[:, :3], rtol=1e-4, atol=1e-4
+            )
+        )
+        self.assertLess(solver.per_iteration_errors[-1], solver.per_iteration_errors[0])
 
     def test_incorrect_params(self) -> None:
         """Test solve_ik() with incorrect parameter transform."""
@@ -117,6 +266,29 @@ class TestSolver(unittest.TestCase):
             solver_function.add_error_function,
             pym_solver2.LimitErrorFunction(character2),
         )
+
+    def test_limit_error_generalized_loss(self) -> None:
+        """LimitErrorFunction's generalized-loss alpha/c parameters change the penalty."""
+
+        character = pym_test_utils.create_test_character(num_joints=4)
+        n_params = character.parameter_transform.size
+
+        # The test character has a MinMax limit on parameter 0; drive it well past the bound so the
+        # limit is violated and the loss shape actually matters.
+        model_params = np.zeros(n_params, dtype=np.float32)
+        model_params[0] = 1.0
+
+        # The default constructor uses an L2 loss; alpha/c select a different generalized loss
+        # (here Cauchy), which downweights the large violation relative to L2.
+        l2_limit = pym_solver2.LimitErrorFunction(character)
+        cauchy_limit = pym_solver2.LimitErrorFunction(character, alpha=0.0, c=2.0)
+
+        l2_error = l2_limit.get_error(model_params)
+        cauchy_error = cauchy_limit.get_error(model_params)
+
+        self.assertGreater(l2_error, 0.0)
+        self.assertGreater(cauchy_error, 0.0)
+        self.assertLess(cauchy_error, l2_error)
 
     def test_get_gradient_and_jacobian(self) -> None:
         """Test that get_gradient and get_jacobian do something reasonable for error functions."""
@@ -1255,8 +1427,6 @@ class TestSolver(unittest.TestCase):
 
     def test_camera_projection_constraint(self) -> None:
         """Test CameraProjectionErrorFunction moves a joint to match a target 2D pixel."""
-        import pymomentum.camera as pym_camera
-
         # Create a test character
         character = pym_test_utils.create_test_character(num_joints=4)
         n_params = character.parameter_transform.size
@@ -2957,8 +3127,6 @@ class TestSolver(unittest.TestCase):
 
     def test_add_camera_intrinsics_parameters(self) -> None:
         """Test adding camera intrinsics parameters for multiple cameras."""
-        import pymomentum.camera as pym_camera
-
         character = pym_test_utils.create_test_character(num_joints=4)
         orig_n_params = character.parameter_transform.size
 
@@ -3007,8 +3175,6 @@ class TestSolver(unittest.TestCase):
 
     def test_extract_and_set_camera_intrinsics(self) -> None:
         """Test round-tripping intrinsics values through model parameters."""
-        import pymomentum.camera as pym_camera
-
         character = pym_test_utils.create_test_character(num_joints=4)
 
         cam = pym_camera.PinholeIntrinsicsModel(
@@ -3045,8 +3211,6 @@ class TestSolver(unittest.TestCase):
 
     def test_batched_camera_intrinsics(self) -> None:
         """Test extract/set camera intrinsics with batched (2D) model parameters."""
-        import pymomentum.camera as pym_camera
-
         character = pym_test_utils.create_test_character(num_joints=4)
 
         cam = pym_camera.PinholeIntrinsicsModel(
@@ -3237,3 +3401,85 @@ class TestSolver(unittest.TestCase):
         np.testing.assert_allclose(
             skel_out[:, :3], skel_init[:, :3] + transform[:3], atol=1e-2
         )
+
+    def test_joint_to_joint_sequence_error_function(self) -> None:
+        """Test JointToJointSequenceErrorFunction creation and basic behavior."""
+        character = pym_test_utils.create_test_character(num_joints=4)
+        n_params = character.parameter_transform.size
+
+        # Create error function
+        ef = pym_solver2.JointToJointSequenceErrorFunction(
+            character,
+            weight=1.0,
+            position_weight=2.0,
+            orientation_weight=0.5,
+        )
+        self.assertEqual(ef.weight, 1.0)
+        self.assertEqual(ef.position_weight, 2.0)
+        self.assertEqual(ef.orientation_weight, 0.5)
+
+        # Add constraints
+        ef.add_constraint(source_joint=2, reference_joint=0)
+        ef.add_constraint(
+            source_joint=1,
+            reference_joint=3,
+            weight=0.5,
+            name="test_constraint",
+        )
+        self.assertEqual(ef.num_constraints, 2)
+
+        # Same parameters on both frames: zero error
+        model_params_same = np.zeros((2, n_params), dtype=np.float32)
+        error = ef.get_error(model_params_same)
+        self.assertAlmostEqual(error, 0.0, places=6)
+
+        # Different parameters on both frames: non-zero error
+        rng = np.random.RandomState(42)
+        model_params_diff = rng.randn(2, n_params).astype(np.float32) * 0.1
+        error = ef.get_error(model_params_diff)
+        self.assertGreater(error, 0.0)
+
+        # Clear constraints
+        ef.clear_constraints()
+        self.assertEqual(ef.num_constraints, 0)
+
+        # After clearing, error should be zero
+        error = ef.get_error(model_params_diff)
+        self.assertAlmostEqual(error, 0.0, places=6)
+
+    def test_joint_to_joint_sequence_error_function_solve_reduces_error(
+        self,
+    ) -> None:
+        """Test solve_sequence() can reduce joint-to-joint sequence error."""
+        character = pym_test_utils.create_test_character(num_joints=4)
+        n_params = character.parameter_transform.size
+        n_frames = 2
+
+        rng = np.random.RandomState(7)
+        model_params_init = np.zeros((n_frames, n_params), dtype=np.float32)
+        model_params_init[1] = (rng.randn(n_params) * 0.25).astype(np.float32)
+
+        rel_error = pym_solver2.JointToJointSequenceErrorFunction(
+            character,
+            weight=10.0,
+            position_weight=10.0,
+            orientation_weight=10.0,
+        )
+        rel_error.add_constraint(source_joint=2, reference_joint=0)
+        initial_error = rel_error.get_error(model_params_init)
+        self.assertGreater(initial_error, 1e-4)
+
+        solver_function = pym_solver2.SequenceSolverFunction(character, n_frames)
+        solver_function.set_enabled_parameters(np.ones(n_params, dtype=bool))
+        solver_function.add_sequence_error_function(0, rel_error)
+
+        solver_options = pym_solver2.SequenceSolverOptions()
+        solver_options.max_iterations = 25
+        solver_options.regularization = 1e-6
+
+        model_params_final = pym_solver2.solve_sequence(
+            solver_function, model_params_init, solver_options
+        )
+
+        final_error = rel_error.get_error(model_params_final)
+        self.assertLess(final_error, initial_error * 1e-3)

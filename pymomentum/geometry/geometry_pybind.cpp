@@ -25,11 +25,14 @@
 #include "pymomentum/geometry/sdf_collider_pybind.h"
 #include "pymomentum/geometry/skeleton_pybind.h"
 #include "pymomentum/geometry/skin_weights_pybind.h"
+#include "pymomentum/geometry/support_contacts_pybind.h"
 #include "pymomentum/geometry/texture_classification.h"
+#include "pymomentum/python_utility/eigen_quaternion.h"
 
 #include <momentum/character/blend_shape.h>
 #include <momentum/character/character.h>
 #include <momentum/character/character_utility.h>
+#include <momentum/character/collision_geometry.h>
 #include <momentum/character/fwd.h>
 #include <momentum/character/inverse_parameter_transform.h>
 #include <momentum/character/joint.h>
@@ -43,12 +46,14 @@
 #include <momentum/io/gltf/gltf_io.h>
 #include <momentum/io/legacy_json/legacy_json_io.h>
 #include <momentum/io/marker/coordinate_system.h>
+#include <momentum/io/obj/obj_io.h>
 #include <momentum/io/shape/blend_shape_io.h>
 #include <momentum/io/skeleton/locator_io.h>
 #include <momentum/math/intersection.h>
 #include <momentum/math/mesh.h>
 #include <momentum/math/mppca.h>
 #include <pybind11/eigen.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <Eigen/Core>
@@ -62,6 +67,44 @@ namespace py = pybind11;
 namespace mm = momentum;
 
 using namespace pymomentum;
+
+namespace {
+
+using OptionalTransformArray =
+    std::optional<py::array_t<float, py::array::c_style | py::array::forcecast>>;
+
+Eigen::Matrix4f collisionTransformFromPython(const OptionalTransformArray& transformation) {
+  if (!transformation.has_value()) {
+    return Eigen::Matrix4f::Identity();
+  }
+
+  const auto& array = transformation.value();
+  MT_THROW_IF(
+      array.ndim() != 2 || array.shape(0) != 4 || array.shape(1) != 4,
+      "Expected collision primitive transformation to have shape (4, 4)");
+
+  Eigen::Matrix4f matrix;
+  const auto values = array.unchecked<2>();
+  for (Eigen::Index row = 0; row < 4; ++row) {
+    for (Eigen::Index col = 0; col < 4; ++col) {
+      matrix(row, col) = values(row, col);
+    }
+  }
+  return matrix;
+}
+
+int collisionParentToPython(size_t parent) {
+  if (parent == mm::kInvalidIndex) {
+    return -1;
+  }
+  MT_THROW_IF(
+      parent > static_cast<size_t>(std::numeric_limits<int>::max()),
+      "Collision primitive parent index {} cannot be represented as a Python int",
+      parent);
+  return static_cast<int>(parent);
+}
+
+} // namespace
 
 PYBIND11_MODULE(geometry, m) {
   // TODO more explanation
@@ -111,6 +154,22 @@ PYBIND11_MODULE(geometry, m) {
       .value("Binary", mm::GltfFileFormat::Binary)
       .value("Ascii", mm::GltfFileFormat::Ascii);
 
+  // =====================================================
+  // momentum::GltfAnimationInterpolation enum
+  // Must be defined before FileSaveOptions since FileSaveOptions uses it
+  // =====================================================
+  py::enum_<mm::GltfAnimationInterpolation>(
+      m,
+      "GltfAnimationInterpolation",
+      "How GLTF animation samplers interpolate between their keys (default: Step). The values "
+      "at the keys are the same either way; Linear lets readers that evaluate between frames "
+      "see the motion.")
+      .value("Step", mm::GltfAnimationInterpolation::Step, "Hold each key until the next one.")
+      .value(
+          "Linear",
+          mm::GltfAnimationInterpolation::Linear,
+          "Interpolate between keys (slerp for rotations).");
+
   // We need to forward-declare classes so that if we refer to them they get
   // typed correctly; otherwise we end up with "momentum::Locator" in the
   // docstrings/type descriptors.
@@ -158,7 +217,13 @@ PYBIND11_MODULE(geometry, m) {
       "A 3D point attached to a skeleton joint used for inverse kinematics constraints. "
       "Locators define target positions that the character should reach during pose optimization, "
       "with configurable weights and axis locks for fine-grained control.");
-  auto skinnedLocatorClass = py::class_<mm::SkinnedLocator>(m, "SkinnedLocator");
+  auto skinnedLocatorClass = py::class_<mm::SkinnedLocator>(
+      m,
+      "SkinnedLocator",
+      "A locator whose position is skinned by a blend of several joints, like a mesh vertex. "
+      "Unlike a :class:`Locator`, which is rigidly attached to a single joint, a skinned locator "
+      "is defined in the character's rest pose and models e.g. a motion capture marker attached "
+      "to the skin, where blending several joint transforms is more accurate.");
   auto blendShapeBaseClass = py::class_<mm::BlendShapeBase, std::shared_ptr<mm::BlendShapeBase>>(
       m,
       "BlendShapeBase",
@@ -177,6 +242,16 @@ PYBIND11_MODULE(geometry, m) {
       "TaperedCapsule",
       "A tapered capsule primitive used for collision detection and physics simulation. "
       "Represents a capsule with potentially different radii at each end, attached to a skeleton joint.");
+  auto ellipsoidClass = py::class_<mm::CollisionEllipsoid>(
+      m,
+      "Ellipsoid",
+      "An ellipsoid primitive used for collision detection and physics simulation. "
+      "Represents an oriented ellipsoid attached to a skeleton joint.");
+  auto boxClass = py::class_<mm::CollisionBox>(
+      m,
+      "Box",
+      "A box primitive used for collision detection and physics simulation. "
+      "Represents an oriented box attached to a skeleton joint.");
   py::class_<mm::SDFColliderT<float>> sdfColliderClass = py::class_<mm::SDFColliderT<float>>(
       m,
       "SDFCollider",
@@ -211,6 +286,14 @@ PYBIND11_MODULE(geometry, m) {
       "This struct consolidates save options that were previously scattered across "
       "multiple function parameters. Format-specific options (e.g., FBX coordinate "
       "system, GLTF extensions) are included but only used by their respective formats.");
+  auto characterMassScaleClass = py::enum_<mm::CharacterMassScale>(
+      m, "CharacterMassScale", "Physical mass scaling policy used when scaling a Character.");
+  auto jointPhysicalPropertiesClass = py::class_<mm::JointPhysicalProperties>(
+      m,
+      "JointPhysicalProperties",
+      "Physical mass properties for one skeleton joint. Length-valued fields use "
+      "Momentum units: centimeters for offsets and kilogram-centimeters squared "
+      "for inertia.");
 
   blendShapeBaseClass
       .def_property_readonly(
@@ -390,7 +473,16 @@ The resulting arrays are as follows:
 :param parameter_transform: An optional parameter transform used to map the parameters; if not present, then the param_idx array will be empty.
 :return: a tuple (pi, mean, weights, sigma, param_idx) for the Probabilistic PCA model.)",
           py::arg("parameter_transform") = std::optional<const mm::ParameterTransform*>())
-      .def("get_mixture", &getMppcaModel, py::arg("i_model"))
+      .def(
+          "get_mixture",
+          &getMppcaModel,
+          R"(Return the parameters of a single PPCA model in the mixture.
+
+The covariance of the returned Gaussian is ``sigma2 * I + W @ W.T``.
+
+:param i_model: Index of the mixture component, in ``[0, n_mixtures)``.
+:return: A tuple ``(pi, mu, W, sigma2)``: the mixture weight, the (dimension) mean, the (dimension x q) PCA basis and the *squared* uniform variance.)",
+          py::arg("i_model"))
       .def_static(
           "load",
           &loadPosePriorFromFile,
@@ -419,11 +511,11 @@ The resulting arrays are as follows:
   capsuleClass
       .def(
           py::init<>([](int parent,
-                        const std::optional<Eigen::Matrix4f>& transformation,
+                        const OptionalTransformArray& transformation,
                         const std::optional<Eigen::Vector2f>& radius,
                         float length) {
             mm::TaperedCapsule capsule;
-            capsule.transformation = transformation.value_or(Eigen::Matrix4f::Identity());
+            capsule.transformation = collisionTransformFromPython(transformation);
             capsule.radius = radius.value_or(Eigen::Vector2f::Ones());
             capsule.parent = parent;
             capsule.length = length;
@@ -436,7 +528,7 @@ The resulting arrays are as follows:
 :param parent: Parent joint to which the capsule is attached.
 :param length: Length of the capsule in local space.)",
           py::arg("parent"),
-          py::arg("transformation") = std::optional<Eigen::Matrix4f>{},
+          py::arg("transformation") = py::none(),
           py::arg("radius") = std::optional<Eigen::Vector2f>{},
           py::arg("length") = 1.0f)
       .def_property_readonly(
@@ -451,17 +543,147 @@ The resulting arrays are as follows:
           "Start and end radius for the capsule.")
       .def_property_readonly(
           "parent",
-          [](const mm::TaperedCapsule& capsule) -> int { return capsule.parent; },
+          [](const mm::TaperedCapsule& capsule) -> int {
+            return collisionParentToPython(capsule.parent);
+          },
           "Parent joint to which the capsule is attached.")
       .def_property_readonly(
-          "length", [](const mm::TaperedCapsule& capsule) -> float { return capsule.length; })
+          "length",
+          [](const mm::TaperedCapsule& capsule) -> float { return capsule.length; },
+          "Length of the capsule along the x-axis of its local transformation.")
       .def("__repr__", [](const mm::TaperedCapsule& tc) {
         return fmt::format(
             "TaperedCapsule(parent={}, length={}, radius=[{}, {}])",
-            tc.parent,
+            collisionParentToPython(tc.parent),
             tc.length,
             tc.radius[0],
             tc.radius[1]);
+      });
+
+  characterMassScaleClass.value("PreserveMass", mm::CharacterMassScale::PreserveMass)
+      .value("PreserveDensity", mm::CharacterMassScale::PreserveDensity);
+
+  jointPhysicalPropertiesClass
+      .def(
+          py::init<>(),
+          "Creates physical properties with zero mass and inertia, not yet assigned to a joint.")
+      .def_readwrite(
+          "joint_name",
+          &mm::JointPhysicalProperties::jointName,
+          "Name of the skeleton joint that owns this physical body.")
+      .def_readwrite(
+          "joint_index",
+          &mm::JointPhysicalProperties::jointIndex,
+          "Index of the skeleton joint that owns this physical body.")
+      .def_readwrite("mass", &mm::JointPhysicalProperties::mass, "Body mass in kilograms.")
+      .def_readwrite(
+          "center_of_mass_offset",
+          &mm::JointPhysicalProperties::centerOfMassOffset,
+          "Local center-of-mass offset from the joint frame, in centimeters.")
+      .def_readwrite(
+          "inertia",
+          &mm::JointPhysicalProperties::inertia,
+          "Inertia tensor expressed in the local inertia frame, in kilogram-centimeters squared.")
+      .def_readwrite(
+          "inertia_rotation",
+          &mm::JointPhysicalProperties::inertiaRotation,
+          "Rotation from the inertia frame to the joint frame.")
+      .def("__repr__", [](const mm::JointPhysicalProperties& properties) {
+        return fmt::format(
+            "JointPhysicalProperties(joint_name='{}', joint_index={}, mass={})",
+            properties.jointName,
+            properties.jointIndex,
+            properties.mass);
+      });
+
+  ellipsoidClass
+      .def(
+          py::init<>([](int parent,
+                        const OptionalTransformArray& transformation,
+                        const std::optional<Eigen::Vector3f>& radii) {
+            mm::CollisionEllipsoid ellipsoid;
+            ellipsoid.transformation = collisionTransformFromPython(transformation);
+            ellipsoid.radii = radii.value_or(Eigen::Vector3f::Ones());
+            ellipsoid.parent = parent;
+            return ellipsoid;
+          }),
+          R"(Create an ellipsoid using its parent, transformation, and radii.
+
+:param parent: Parent joint to which the ellipsoid is attached.
+:param transformation: Transformation defining the center and orientation relative to the parent coordinate system.
+:param radii: Radii along the local x, y, and z axes.)",
+          py::arg("parent"),
+          py::kw_only(),
+          py::arg("transformation") = py::none(),
+          py::arg("radii") = std::optional<Eigen::Vector3f>{})
+      .def_property_readonly(
+          "transformation",
+          [](const mm::CollisionEllipsoid& ellipsoid) -> Eigen::Matrix4f {
+            return ellipsoid.transformation.toMatrix();
+          },
+          "Transformation defining the center and orientation relative to the parent coordinate system")
+      .def_property_readonly(
+          "radii",
+          [](const mm::CollisionEllipsoid& ellipsoid) -> Eigen::Vector3f {
+            return ellipsoid.radii;
+          },
+          "Radii along the local x, y, and z axes.")
+      .def_property_readonly(
+          "parent",
+          [](const mm::CollisionEllipsoid& ellipsoid) -> int {
+            return collisionParentToPython(ellipsoid.parent);
+          },
+          "Parent joint to which the ellipsoid is attached.")
+      .def("__repr__", [](const mm::CollisionEllipsoid& ellipsoid) {
+        return fmt::format(
+            "Ellipsoid(parent={}, radii=[{}, {}, {}])",
+            collisionParentToPython(ellipsoid.parent),
+            ellipsoid.radii[0],
+            ellipsoid.radii[1],
+            ellipsoid.radii[2]);
+      });
+
+  boxClass
+      .def(
+          py::init<>([](int parent,
+                        const OptionalTransformArray& transformation,
+                        const std::optional<Eigen::Vector3f>& halfExtents) {
+            mm::CollisionBox box;
+            box.transformation = collisionTransformFromPython(transformation);
+            box.halfExtents = halfExtents.value_or(Eigen::Vector3f::Ones());
+            box.parent = parent;
+            return box;
+          }),
+          R"(Create a box using its parent, transformation, and half extents.
+
+:param parent: Parent joint to which the box is attached.
+:param transformation: Transformation defining the center and orientation relative to the parent coordinate system.
+:param half_extents: Half extents along the local x, y, and z axes.)",
+          py::arg("parent"),
+          py::kw_only(),
+          py::arg("transformation") = py::none(),
+          py::arg("half_extents") = std::optional<Eigen::Vector3f>{})
+      .def_property_readonly(
+          "transformation",
+          [](const mm::CollisionBox& box) -> Eigen::Matrix4f {
+            return box.transformation.toMatrix();
+          },
+          "Transformation defining the center and orientation relative to the parent coordinate system")
+      .def_property_readonly(
+          "half_extents",
+          [](const mm::CollisionBox& box) -> Eigen::Vector3f { return box.halfExtents; },
+          "Half extents along the local x, y, and z axes.")
+      .def_property_readonly(
+          "parent",
+          [](const mm::CollisionBox& box) -> int { return collisionParentToPython(box.parent); },
+          "Parent joint to which the box is attached.")
+      .def("__repr__", [](const mm::CollisionBox& box) {
+        return fmt::format(
+            "Box(parent={}, half_extents=[{}, {}, {}])",
+            collisionParentToPython(box.parent),
+            box.halfExtents[0],
+            box.halfExtents[1],
+            box.halfExtents[2]);
       });
 
   // Class Marker, defining the properties:
@@ -503,7 +725,7 @@ The resulting arrays are as follows:
   //    name
   //    frames
   //    fps
-  markerSequenceClass.def(py::init())
+  markerSequenceClass.def(py::init(), "Creates an empty marker sequence.")
       .def_readwrite("name", &mm::MarkerSequence::name, "Name of the subject")
       .def_readwrite("frames", &mm::MarkerSequence::frames, "Marker data in [nframes][nMarkers]")
       .def_readwrite("fps", &mm::MarkerSequence::fps, "Frame rate")
@@ -527,6 +749,11 @@ The resulting arrays are as follows:
                       const momentum::FbxCoordSystem coordSystem) {
             return momentum::FbxCoordSystemInfo{upVector, frontVector, coordSystem};
           }),
+          R"(Creates FBX coordinate system information.
+
+:param up_vector: The axis that points up.
+:param front_vector: The axis that points to the front, relative to the up vector.
+:param coord_system: The handedness of the coordinate system.)",
           py::arg("up_vector"),
           py::arg("front_vector"),
           py::arg("coord_system"))
@@ -609,7 +836,8 @@ The resulting arrays are as follows:
                       mm::FbxCoordSystemInfo coordSystemInfo,
                       std::string_view fbxNamespace,
                       bool extensions,
-                      mm::GltfFileFormat gltfFileFormat) {
+                      mm::GltfFileFormat gltfFileFormat,
+                      mm::GltfAnimationInterpolation gltfAnimationInterpolation) {
             mm::FileSaveOptions options;
             options.mesh = mesh;
             options.locators = locators;
@@ -620,6 +848,7 @@ The resulting arrays are as follows:
             options.fbxNamespace = fbxNamespace;
             options.extensions = extensions;
             options.gltfFileFormat = gltfFileFormat;
+            options.gltfAnimationInterpolation = gltfAnimationInterpolation;
             return options;
           }),
           py::arg("mesh") = true,
@@ -631,6 +860,7 @@ The resulting arrays are as follows:
           py::arg("fbx_namespace") = "",
           py::arg("extensions") = true,
           py::arg("gltf_file_format") = mm::GltfFileFormat::Auto,
+          py::arg("gltf_animation_interpolation") = mm::GltfAnimationInterpolation::Step,
           R"(Create FileSaveOptions with custom settings.
 
 :param mesh: Include mesh geometry in the output (default: True)
@@ -641,7 +871,8 @@ The resulting arrays are as follows:
 :param coord_system_info: FBX coordinate system configuration (default: Maya Y-up)
 :param fbx_namespace: Optional namespace prefix for FBX node names (default: empty)
 :param extensions: Enable GLTF extensions (default: True)
-:param gltf_file_format: GLTF file format selection (default: Auto))
+:param gltf_file_format: GLTF file format selection (default: Auto)
+:param gltf_animation_interpolation: Interpolation of the joint and blend shape animation samplers, see :class:`GltfAnimationInterpolation` (default: Step))
           )")
       .def_readwrite(
           "mesh", &mm::FileSaveOptions::mesh, "Include mesh geometry in the output (default: true)")
@@ -680,6 +911,11 @@ The resulting arrays are as follows:
           "gltf_file_format",
           &mm::FileSaveOptions::gltfFileFormat,
           "GLTF file format selection (default: Auto), only used for GLTF output")
+      .def_readwrite(
+          "gltf_animation_interpolation",
+          &mm::FileSaveOptions::gltfAnimationInterpolation,
+          "Interpolation of the joint and blend shape animation samplers (default: Step); marker "
+          "animation always uses Step. Only used for GLTF output")
       .def("__repr__", [](const mm::FileSaveOptions& opts) {
         std::string gltfFormatStr;
         switch (opts.gltfFileFormat) {
@@ -748,7 +984,8 @@ The resulting arrays are as follows:
 
         return fmt::format(
             "FileSaveOptions(mesh={}, locators={}, collisions={}, blend_shapes={}, permissive={}, "
-            "coord_system_info={}, fbx_namespace='{}', extensions={}, gltf_file_format={})",
+            "coord_system_info={}, fbx_namespace='{}', extensions={}, gltf_file_format={}, "
+            "gltf_animation_interpolation={})",
             opts.mesh,
             opts.locators,
             opts.collisions,
@@ -757,7 +994,9 @@ The resulting arrays are as follows:
             coordSystemInfoStr,
             opts.fbxNamespace,
             opts.extensions,
-            gltfFormatStr);
+            gltfFormatStr,
+            opts.gltfAnimationInterpolation == mm::GltfAnimationInterpolation::Linear ? "Linear"
+                                                                                      : "Step");
       });
 
   // loadMotion(gltfFilename)
@@ -777,6 +1016,42 @@ you will likely want to retarget the parameters using the :meth:`mapParameters` 
       )",
       py::arg("gltf_filename"));
 
+  m.def(
+      "join_takes_on_shared_timeline",
+      &joinFbxTakesOnSharedTimeline,
+      py::call_guard<py::gil_scoped_release>(),
+      R"(Join the takes of every character, as :meth:`Character.load_fbx_characters_with_motion`
+returns them, into one motion per character on a timeline shared by all characters.
+
+Take ``i`` starts at the same frame for every character. A character whose take is shorter, or
+that the take does not animate, holds its last pose until the take ends; before its first animated
+frame, that is its rest pose (zero joint parameters).
+
+:param takes_per_character: For every character, its takes, index-aligned across characters; each
+    take is a numpy array of shape ``(n_frames, n_joint_parameters)``, and a take without frames does
+    not animate the character.
+:return: One motion per character, a numpy array of shape ``(n_frames, n_joint_parameters)`` with
+    the same frame count for every character, or ``None`` for a character that no take animates.
+      )",
+      py::arg("takes_per_character"));
+
+  m.def(
+      "load_obj",
+      [](const std::string& path) { return mm::loadObj(path); },
+      R"(Load a mesh from a Wavefront OBJ file.
+
+Reads positions, texture coordinates and faces. Polygons are fan-triangulated, with the
+original topology kept in the mesh's polygon arrays. Texture coordinates are kept only if
+every face has them, since they must stay index-aligned with the triangulated faces.
+
+Normals are recomputed from the geometry rather than read from the file, because a Mesh
+stores one normal per vertex while OBJ indexes them per face corner.
+
+:param path: Path to a .obj file.
+:return: The loaded Mesh.
+      )",
+      py::arg("path"));
+
   // loadMarkersFromFile(path, mainSubjectOnly)
   // TODO(T138941756): Expose the loadMarker and loadMarkersForMainSubject
   // APIs separately from markerIO.h loadMarkersFromFile(path,
@@ -786,7 +1061,7 @@ you will likely want to retarget the parameters using the :meth:`mapParameters` 
       &loadMarkersFromFile,
       R"(Load 3d mocap marker data from file.
 
-:param path: A marker data file: .c3d, .gltf, or .trc.
+:param path: A marker data file: .c3d, .trc, .glb, .gltf or .fbx (the extension in any letter case).
 :param main_subject_only: True to load only one subject's data.
 :param up: The up vector to use for the coordinate system, default to Y.
 :return: an array of MarkerSequence, one per subject in the file.
@@ -1044,6 +1319,8 @@ Supports arbitrary leading dimensions with broadcasting and both float32/float64
   Shape: [..., numJoints, 8])",
       py::arg("character"),
       py::arg("joint_parameters"));
+
+  addSupportContactBindings(m);
 
   // jointParametersToLocalSkeletonState(character, jointParameters)
   m.def(

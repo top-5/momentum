@@ -11,6 +11,8 @@
 
 #include "axel/common/Constants.h"
 
+#include <array>
+
 namespace axel {
 
 class SignedDistanceFieldTest : public ::testing::Test {
@@ -210,6 +212,131 @@ TEST_F(SignedDistanceFieldTest, BoundaryHandling) {
   const Eigen::Vector3f clampedPos2 = sdf_->gridToWorld(Eigen::Vector3f(3.0f, 3.0f, 3.0f));
   const float expectedValue2 = 1.0f + (outsidePos2 - clampedPos2).norm();
   EXPECT_NEAR(outsideValue2, expectedValue2, 1e-5f);
+}
+
+TEST_F(SignedDistanceFieldTest, BoundaryGradientPointsAwayFromTheGrid) {
+  // The gradient counterpart of BoundaryHandling above, which only checks the
+  // value. Outside the grid `sample()` adds the distance from the query point
+  // to the clamped boundary point, so the field grows outward -- and its
+  // gradient must therefore point outward too. Returning the inward direction
+  // reads as "moving further away gets you closer", which silently inverts the
+  // Jacobian of any error function pulling a point toward a target distance
+  // from outside the grid. Collision terms never noticed: they act only on
+  // penetration, which is always inside.
+  //
+  // A uniform field on purpose. For a query outside on one axis the true
+  // derivative also picks up the field's variation *along* the boundary face
+  // (OutsideGradientKeepsTheDerivativeAlongTheBoundary covers that term).
+  // Making the field constant removes it, so the finite difference is exactly
+  // the outward unit vector and the comparison isolates the sign.
+  constexpr float kUniform = 2.0f;
+  sdf_->fill(kUniform);
+
+  constexpr float kStep = 1e-3f;
+  const auto centralDifference = [&](const Eigen::Vector3f& p) {
+    Eigen::Vector3f out;
+    for (int axis = 0; axis < 3; ++axis) {
+      Eigen::Vector3f step = Eigen::Vector3f::Zero();
+      step[axis] = kStep;
+      // Materialised rather than passed as an Eigen expression: sample() is
+      // templated on the scalar and cannot deduce it from a CwiseBinaryOp.
+      const Eigen::Vector3f ahead = p + step;
+      const Eigen::Vector3f behind = p - step;
+      out[axis] = (sdf_->sample(ahead) - sdf_->sample(behind)) / (2.0f * kStep);
+    }
+    return out;
+  };
+
+  // The grid spans world (0,0,0)..(2.25,2.25,2.25): four samples per axis at a
+  // spacing of 3/4. Exits on one axis and on all three, so a sign error cannot
+  // hide behind a symmetric direction.
+  const Eigen::Vector3f maxGrid = sdf_->resolution().cast<float>() - Eigen::Vector3f::Ones();
+  const auto outwardFrom = [&](const Eigen::Vector3f& p) {
+    const Eigen::Vector3f clamped = sdf_->worldToGrid(p).cwiseMax(0.0f).cwiseMin(maxGrid);
+    return (p - sdf_->gridToWorld(clamped)).eval();
+  };
+
+  const std::array<Eigen::Vector3f, 3> outsidePositions = {
+      Eigen::Vector3f(6.0f, 1.5f, 1.5f),
+      Eigen::Vector3f(-3.0f, 1.5f, 1.5f),
+      Eigen::Vector3f(-2.0f, -2.0f, -2.0f)};
+
+  for (const auto& position : outsidePositions) {
+    const auto [distance, gradient] = sdf_->sampleWithGradient(position);
+    const Eigen::Vector3f numerical = centralDifference(position);
+
+    EXPECT_NEAR(distance, sdf_->sample(position), 1e-4f)
+        << "sampleWithGradient and sample disagree at " << position.transpose();
+    EXPECT_LT((gradient - numerical).norm(), 1e-2f)
+        << "at " << position.transpose() << ": analytical " << gradient.transpose()
+        << " vs finite difference of sample() " << numerical.transpose();
+
+    // The invariant behind the comparison, stated directly: the distance grows
+    // as the query leaves the grid, so the gradient has a positive component
+    // along the direction it left in.
+    EXPECT_GT(gradient.dot(outwardFrom(position)), 0.0f)
+        << "gradient " << gradient.transpose() << " points back into the grid from "
+        << position.transpose();
+  }
+
+  // Inside the grid the two must still agree -- a uniform field has no
+  // gradient there, so this is the control that the outward term is only
+  // applied outside.
+  const Eigen::Vector3f inside(1.0f, 1.0f, 1.0f);
+  EXPECT_LT(sdf_->sampleWithGradient(inside).second.norm(), 1e-4f);
+  EXPECT_NEAR(sdf_->sample(inside), kUniform, 1e-5f);
+}
+
+TEST_F(SignedDistanceFieldTest, OutsideGradientKeepsTheDerivativeAlongTheBoundary) {
+  // Outside the grid `sample()` returns f(c) + |p - c|, where c clamps p onto the grid and f is
+  // the trilinear interpolation. Along an axis that was not clamped, c moves with p, so the
+  // derivative there is the interior derivative of f at c; along a clamped axis c stays put and
+  // only |p - c| changes. A query outside on one or two axes (a face or edge region) needs both
+  // terms; only a query outside on all three (a corner region) is the offset direction alone.
+  //
+  // A sphere queried away from its symmetry axes, so f varies along every boundary face. Double
+  // precision keeps the central difference well inside the tolerance.
+  const auto sphere =
+      SignedDistanceFieldd::createSphere(1.0, Eigen::Vector3<Index>(16, 16, 16), 1.0);
+
+  constexpr double kStep = 1e-4;
+  const auto centralDifference = [&](const Eigen::Vector3d& p) {
+    Eigen::Vector3d out;
+    for (int axis = 0; axis < 3; ++axis) {
+      Eigen::Vector3d step = Eigen::Vector3d::Zero();
+      step[axis] = kStep;
+      const Eigen::Vector3d ahead = p + step;
+      const Eigen::Vector3d behind = p - step;
+      out[axis] = (sphere.sample(ahead) - sphere.sample(behind)) / (2.0 * kStep);
+    }
+    return out;
+  };
+
+  // Grid nodes sit at -2 + 0.25 * i for i = 0..15, so the grid covers [-2, 1.75] on each axis.
+  // Unclamped coordinates stay between nodes so that each difference stays inside one cell.
+  const std::array<Eigen::Vector3d, 6> outsidePositions = {
+      // One axis clamped.
+      Eigen::Vector3d(0.6, 0.85, 2.5),
+      Eigen::Vector3d(0.4, 3.1, -1.1),
+      // Clamped at the lower bound, where the interpolation's derivative along the clamped axis
+      // is nonzero and must not leak into the gradient.
+      Eigen::Vector3d(-2.7, 0.3, -0.65),
+      // Two axes clamped.
+      Eigen::Vector3d(2.4, -2.6, 0.7),
+      Eigen::Vector3d(-0.35, 2.3, -3.0),
+      // All three clamped.
+      Eigen::Vector3d(2.5, 2.2, -2.9)};
+
+  for (const auto& position : outsidePositions) {
+    const auto [distance, gradient] = sphere.sampleWithGradient(position);
+    const Eigen::Vector3d numerical = centralDifference(position);
+
+    EXPECT_NEAR(distance, sphere.sample(position), 1e-12)
+        << "sampleWithGradient and sample disagree at " << position.transpose();
+    EXPECT_LT((gradient - numerical).norm(), 1e-6)
+        << "at " << position.transpose() << ": analytical " << gradient.transpose()
+        << " vs finite difference of sample() " << numerical.transpose();
+  }
 }
 
 TEST_F(SignedDistanceFieldTest, DoubleTypeSDF) {
@@ -588,6 +715,40 @@ TEST_F(SignedDistanceFieldTest, SampleWithGradientConsistency) {
     EXPECT_EQ(separateGradient, combinedGradient)
         << "Gradient vector mismatch at position [" << position.transpose() << "]";
   }
+}
+
+TEST_F(SignedDistanceFieldTest, OffsetShiftsZeroCrossing) {
+  // Create a sphere SDF with radius 1.0
+  auto sdf = SignedDistanceFieldf::createSphere(1.0f, Eigen::Vector3<Index>(16, 16, 16));
+
+  // Sample at a point on the original surface
+  const Eigen::Vector3f surfacePoint(1.0f, 0.0f, 0.0f);
+  EXPECT_NEAR(sdf.sample(surfacePoint), 0.0f, 0.15f);
+
+  // Offset by 0.2 (grow inside): zero-crossing should move outward
+  sdf.offset(0.2f);
+
+  // Point that was on surface is now inside (negative)
+  EXPECT_LT(sdf.sample(surfacePoint), 0.0f);
+
+  // Point at radius 1.2 should now be near zero-crossing
+  const Eigen::Vector3f newSurfacePoint(1.2f, 0.0f, 0.0f);
+  EXPECT_NEAR(sdf.sample(newSurfacePoint), 0.0f, 0.15f);
+}
+
+TEST_F(SignedDistanceFieldTest, OffsetNegativeShrinks) {
+  auto sdf = SignedDistanceFieldf::createSphere(1.0f, Eigen::Vector3<Index>(16, 16, 16));
+
+  // Offset by -0.2 (shrink inside): zero-crossing should move inward
+  sdf.offset(-0.2f);
+
+  // Point at radius 1.0 is now outside (positive)
+  const Eigen::Vector3f originalSurface(1.0f, 0.0f, 0.0f);
+  EXPECT_GT(sdf.sample(originalSurface), 0.0f);
+
+  // Point at radius 0.8 should now be near zero-crossing
+  const Eigen::Vector3f newSurface(0.8f, 0.0f, 0.0f);
+  EXPECT_NEAR(sdf.sample(newSurface), 0.0f, 0.15f);
 }
 
 } // namespace axel

@@ -7,6 +7,7 @@
 
 #include "momentum/solver/gauss_newton_solver.h"
 
+#include "momentum/common/checks.h"
 #include "momentum/common/profile.h"
 #include "momentum/solver/solver_function.h"
 
@@ -21,6 +22,7 @@ GaussNewtonSolverT<T>::GaussNewtonSolverT(const SolverOptions& options, SolverFu
   doLineSearch_ = GaussNewtonSolverOptions().doLineSearch;
   regularization_ = GaussNewtonSolverOptions().regularization;
   useBlockJtJ_ = GaussNewtonSolverOptions().useBlockJtJ;
+  useSparseJtJ_ = GaussNewtonSolverOptions().useSparseJtJ;
   targetRowsPerChunk_ = GaussNewtonSolverOptions().targetRowsPerChunk;
 
   // Update values based on provided options
@@ -40,6 +42,7 @@ void GaussNewtonSolverT<T>::setOptions(const SolverOptions& options) {
     regularization_ = derivedOptions->regularization;
     doLineSearch_ = derivedOptions->doLineSearch;
     useBlockJtJ_ = derivedOptions->useBlockJtJ;
+    useSparseJtJ_ = derivedOptions->useSparseJtJ;
     targetRowsPerChunk_ = derivedOptions->targetRowsPerChunk;
   }
 }
@@ -118,7 +121,8 @@ void GaussNewtonSolverT<T>::computeJtJFromJacobianBlocks() {
   const size_t numBlocks = this->solverFunction_->getJacobianBlockCount();
 
   // Calculate block sizes and find the maximum block size
-  std::vector<size_t> blockSizes(numBlocks);
+  auto& blockSizes = blockSizes_;
+  blockSizes.resize(numBlocks);
   size_t maxBlockSize = 0;
   size_t totalRows = 0;
   for (size_t i = 0; i < numBlocks; ++i) {
@@ -161,9 +165,8 @@ void GaussNewtonSolverT<T>::computeJtJFromJacobianBlocks() {
       continue;
     }
 
-    // Resize Jacobian storage for this chunk (ResizeableMatrix avoids reallocations)
-    jacobian_.resizeAndSetZero(chunkRows, this->numParameters_);
-    residual_.resizeAndSetZero(chunkRows);
+    jacobian_.resize(chunkRows, this->numParameters_);
+    residual_.resize(chunkRows);
 
     // Fill the chunk with block data
     size_t rowPos = 0;
@@ -179,9 +182,23 @@ void GaussNewtonSolverT<T>::computeJtJFromJacobianBlocks() {
       size_t actualRows = 0;
       error += this->solverFunction_->computeJacobianBlock(
           this->parameters_, i, jacBlock, resBlock, actualRows);
+      MT_CHECK(
+          actualRows <= blockSize,
+          "Jacobian block {} used {} rows but only {} rows were allocated",
+          i,
+          actualRows,
+          blockSize);
 
-      rowPos += blockSize;
+      rowPos += actualRows;
     }
+
+    if (rowPos == 0) {
+      jacobian_.clearRows(0);
+      residual_.clearRows(0);
+      continue;
+    }
+
+    auto activeJacobianRows = jacobian_.mat().topRows(rowPos);
 
     // Remap columns to subset parameter space (in-place, similar to SubsetGaussNewtonSolver)
     // Move the enabled columns of the Jacobian into place.
@@ -190,16 +207,24 @@ void GaussNewtonSolverT<T>::computeJtJFromJacobianBlocks() {
     // this will effectively be a no-op since enabledParameters_[iSubsetParam] == iSubsetParam.
     for (int iSubsetParam = 0; iSubsetParam < nSubsetParams; ++iSubsetParam) {
       if (enabledParameters_[iSubsetParam] > iSubsetParam) {
-        jacobian_.mat().col(iSubsetParam) = jacobian_.mat().col(enabledParameters_[iSubsetParam]);
+        activeJacobianRows.col(iSubsetParam) =
+            activeJacobianRows.col(enabledParameters_[iSubsetParam]);
       }
     }
 
     // Accumulate JtJ and JtR for this chunk
-    const auto J_chunk = jacobian_.mat().leftCols(nSubsetParams);
-    const auto r_chunk = residual_.vec();
+    const auto J_chunk = activeJacobianRows.leftCols(nSubsetParams);
+    const auto r_chunk = residual_.vec().head(rowPos);
 
-    hessianApprox_.template triangularView<Eigen::Lower>() += J_chunk.transpose() * J_chunk;
-    JtR_.noalias() += J_chunk.transpose() * r_chunk;
+    if (useSparseJtJ_) {
+      jtjAccumulator_.accumulate(J_chunk, r_chunk, hessianApprox_, JtR_);
+    } else {
+      hessianApprox_.template triangularView<Eigen::Lower>() += J_chunk.transpose() * J_chunk;
+      JtR_.noalias() += J_chunk.transpose() * r_chunk;
+    }
+
+    jacobian_.clearRows(rowPos);
+    residual_.clearRows(rowPos);
   }
 
   this->solverFunction_->finalizeJacobianComputation();
@@ -234,15 +259,16 @@ void GaussNewtonSolverT<T>::doIteration() {
     jtjBlock.diagonal().array() += regularization_;
 
     // Solve
-    Eigen::VectorX<T> subsetDelta = llt_.compute(jtjBlock).solve(jtrBlock);
+    llt_.compute(jtjBlock);
+    subsetDelta_.noalias() = llt_.solve(jtrBlock);
 
     // Map subset delta back to full parameter space
-    Eigen::VectorX<T> delta = Eigen::VectorX<T>::Zero(this->numParameters_);
+    delta_.setZero(this->numParameters_);
     for (int iSubsetParam = 0; iSubsetParam < nSubsetParams; ++iSubsetParam) {
-      delta(enabledParameters_[iSubsetParam]) = subsetDelta(iSubsetParam);
+      delta_(enabledParameters_[iSubsetParam]) = subsetDelta_(iSubsetParam);
     }
 
-    updateParameters(delta);
+    updateParameters(delta_);
   }
 
   // Store history (if enabled)
@@ -275,21 +301,23 @@ void GaussNewtonSolverT<T>::updateParameters(Eigen::VectorX<T>& delta) {
 
   MT_PROFILE_EVENT("Line search");
 
-  static constexpr T kC1 = 1e-3;
+  // The errors are double even when T is float, so the sufficient-decrease test is done in double.
+  // A float threshold loses precision and becomes infinity once the error exceeds the float range.
+  static constexpr double kC1 = 1e-3;
   static constexpr T kTau = 0.5;
   static constexpr size_t kMaxLineSearchSteps = 10;
 
-  const T scaledError = kC1 * this->error_;
-  const Eigen::VectorX<T> parametersOrig = this->parameters_;
+  const double scaledError = kC1 * this->error_;
+  parametersOrig_ = this->parameters_;
   T lineSearchScale = 1.0;
 
   for (size_t i = 0; i < kMaxLineSearchSteps && std::isnormal(lineSearchScale); ++i) {
-    this->parameters_ = parametersOrig;
+    this->parameters_ = parametersOrig_;
 
     this->solverFunction_->updateParameters(this->parameters_, lineSearchScale * delta);
 
     const double errorNew = this->solverFunction_->getError(this->parameters_);
-    if ((this->error_ - errorNew) >= lineSearchScale * scaledError) {
+    if ((this->error_ - errorNew) >= static_cast<double>(lineSearchScale) * scaledError) {
       break;
     }
 

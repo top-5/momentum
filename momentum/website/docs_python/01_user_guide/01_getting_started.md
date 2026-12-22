@@ -29,6 +29,7 @@ Choose your preferred installation method based on your workflow. **We recommend
 pixi add pymomentum
 
 # Explicit backend selection
+pixi add pymomentum-core # NumPy/native modules and pure-Python Torch helpers
 pixi add pymomentum-cpu  # CPU-only
 pixi add pymomentum-gpu  # GPU (CUDA) support
 ```
@@ -44,6 +45,7 @@ pixi add pymomentum-gpu  # GPU (CUDA) support
 conda install -c conda-forge pymomentum
 
 # Explicit backend selection
+conda install -c conda-forge pymomentum-core # NumPy/native modules and pure-Python Torch helpers
 conda install -c conda-forge pymomentum-cpu  # CPU-only
 conda install -c conda-forge pymomentum-gpu  # GPU (CUDA) support
 ```
@@ -68,17 +70,46 @@ For the most stable and well-tested installation experience, we recommend using 
 
 :::
 
+PyPI wheels are built for CPython 3.12 and 3.13 on Linux x86_64 (glibc 2.28
+or newer), macOS 14 or newer on Apple Silicon, and Windows x86_64.
+`pymomentum-gpu` is available for Linux and Windows only. For other Python
+versions or platforms (for example Linux aarch64 or Intel macOS), use the Pixi
+or Conda packages above.
+
 ```bash
 # Using uv (preferred over pip)
+uv add pymomentum-core  # NumPy/native modules and pure-Python Torch helpers
 uv add pymomentum-cpu   # CPU version
-uv add pymomentum-gpu   # GPU version (requires CUDA)
 
 # Alternative: Using pip
+pip install pymomentum-core
 pip install pymomentum-cpu
+```
+
+`pymomentum-cpu` installs the PyTorch version it was built against
+(currently `torch>=2.8,<2.9`).
+
+`pymomentum-gpu` does not install the matching CUDA build of PyTorch (its
+core dependency only requires `torch>=1.13`), because package metadata cannot
+point to PyTorch's CUDA package index. Install the matching CUDA build of
+PyTorch first, then the add-on:
+
+```bash
+pip install "torch>=2.8,<2.9" --index-url https://download.pytorch.org/whl/cu129
 pip install pymomentum-gpu
 ```
 
-**Browse packages:** [pymomentum-cpu](https://pypi.org/project/pymomentum-cpu/), [pymomentum-gpu](https://pypi.org/project/pymomentum-gpu/)
+With uv, run the same two commands with `uv pip install`. Without this
+PyTorch build, the Torch-backed modules fail to import: for example, with a
+different PyTorch version in the environment, `pymomentum.diff_geometry` fails
+with an undefined-symbol error.
+
+Core includes the pure-Python Torch helpers and requires `torch>=1.13` with no
+upper bound. The CPU and GPU distributions add the compiled
+Torch extensions and install a compatible `pymomentum-core`; do not install
+both add-ons in the same environment.
+
+**Browse packages:** [pymomentum-core](https://pypi.org/project/pymomentum-core/), [pymomentum-cpu](https://pypi.org/project/pymomentum-cpu/), [pymomentum-gpu](https://pypi.org/project/pymomentum-gpu/)
 
 ### Checking Available Versions
 
@@ -96,6 +127,16 @@ pixi search -c conda-forge pymomentum
 # or
 conda search -c conda-forge pymomentum
 ```
+
+## Visualizing results
+
+PyMomentum provides a fully featured [software rasterizer](../02_examples/02_visualization_pymomentum_rasterizer.md)
+([API reference](https://facebookresearch.github.io/momentum/python_api_doc/renderer.html))
+for rendering characters, images, videos, and overlays. You can also inspect
+results interactively with [Rerun](https://facebookresearch.github.io/momentum/python_api_doc/rerun_vis.html)
+or [Viser](https://facebookresearch.github.io/momentum/python_api_doc/viser_vis.html),
+or [export glTF/GLB](https://facebookresearch.github.io/momentum/python_api_doc/geometry.html#pymomentum.geometry.Character.save_gltf)
+for use with standard 3D viewers.
 
 ## Building PyMomentum from Source
 

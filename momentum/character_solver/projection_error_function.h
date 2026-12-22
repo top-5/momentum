@@ -105,11 +105,15 @@ class ProjectionErrorFunctionT : public momentum::SkeletonErrorFunctionT<T> {
     return constraints_.at(index);
   }
 
+  /// Default constant weight in MarkerErrorFunction. This can be used for backwards compatibility
+  /// in setWeight().
+  static constexpr T kLegacyWeight = 1e-4;
+
  protected:
   std::vector<ProjectionConstraintDataT<T>> constraints_;
 
   // Projection error is roughly in radians, so a value near 1 is reasonable here:
-  static constexpr T kProjectionWeight = 1.0f;
+  static constexpr T kProjectionWeight = 1.0;
 
   // Ignore projection constraints involving joints closer than this distance.
   // Prevents divide-by-zero in the projection matrix and bad behavior close to

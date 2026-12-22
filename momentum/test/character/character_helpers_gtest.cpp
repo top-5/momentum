@@ -22,10 +22,24 @@
 #include <gtest/gtest.h>
 
 #include <limits>
+#include <string>
+#include <unordered_map>
 
 namespace momentum {
 
 namespace {
+
+template <typename LhsDerived, typename RhsDerived>
+bool lessLexicographic(
+    const Eigen::MatrixBase<LhsDerived>& lhs,
+    const Eigen::MatrixBase<RhsDerived>& rhs) {
+  for (Eigen::Index i = 0; i < lhs.size(); ++i) {
+    if (lhs[i] != rhs[i]) {
+      return lhs[i] < rhs[i];
+    }
+  }
+  return false;
+}
 
 MATCHER_P(FloatNearPointwise, tol, "Value mismatch") {
   for (int i = 0; i < std::get<0>(arg).size(); i++) {
@@ -52,6 +66,8 @@ MATCHER(ElementsEq, "Elements mismatch") {
 MATCHER(ElementsIsApprox, "Elements mismatch") {
   return ::testing::get<0>(arg).isApprox(::testing::get<1>(arg));
 }
+
+constexpr float kPhysicalPropertiesTolerance = 1e-5f;
 
 template <typename DerivedIndexMatrix, typename DerivedWeightMatrix>
 void sortSkinWeightsRows(
@@ -145,16 +161,33 @@ void compareCollisionGeometry(
     EXPECT_EQ(refCollision->size(), collision->size());
     auto sortedRefCollision = *refCollision;
     auto sortedCollision = *collision;
-    auto compareCollisions = [](const TaperedCapsule& l1, const TaperedCapsule& l2) {
+    auto compareCollisions = [](const auto& l1, const auto& l2) {
       if (l1.parent != l2.parent) {
         return l1.parent < l2.parent;
+      }
+      if (l1.type != l2.type) {
+        return static_cast<int>(l1.type) < static_cast<int>(l2.type);
       }
       if (l1.length != l2.length) {
         return l1.length < l2.length;
       }
-      if (!l1.radius.isApprox(l2.radius)) {
-        return l1.radius.x() != l2.radius.x() ? l1.radius.x() < l2.radius.x()
-                                              : l1.radius.y() < l2.radius.y();
+      if (lessLexicographic(l1.radius, l2.radius)) {
+        return true;
+      }
+      if (lessLexicographic(l2.radius, l1.radius)) {
+        return false;
+      }
+      if (lessLexicographic(l1.ellipsoidRadii, l2.ellipsoidRadii)) {
+        return true;
+      }
+      if (lessLexicographic(l2.ellipsoidRadii, l1.ellipsoidRadii)) {
+        return false;
+      }
+      if (lessLexicographic(l1.boxHalfExtents, l2.boxHalfExtents)) {
+        return true;
+      }
+      if (lessLexicographic(l2.boxHalfExtents, l1.boxHalfExtents)) {
+        return false;
       }
       const auto t1 = l1.transformation.toMatrix();
       const auto t2 = l2.transformation.toMatrix();
@@ -172,22 +205,67 @@ void compareCollisionGeometry(
       const auto& collA = sortedRefCollision[i];
       const auto& collB = sortedCollision[i];
 
-      EXPECT_TRUE(collA.isApprox(collB)) << "Collision geometry mismatch at index " << i << ":\n"
-                                         << "- refCollision:\n"
-                                         << "  - radius_0 : " << collA.radius.x() << "\n"
-                                         << "  - radius_1 : " << collA.radius.y() << "\n"
-                                         << "  - length   : " << collA.length << "\n"
-                                         << "  - parent   : " << collA.parent << "\n"
-                                         << "  - transform:\n"
-                                         << collA.transformation.toMatrix() << "\n"
-                                         << "- collision:\n"
-                                         << "  - radius_0 : " << collB.radius.x() << "\n"
-                                         << "  - radius_1 : " << collB.radius.y() << "\n"
-                                         << "  - length   : " << collB.length << "\n"
-                                         << "  - parent   : " << collB.parent << "\n"
-                                         << "  - transform:\n"
-                                         << collB.transformation.toMatrix() << std::endl;
+      EXPECT_TRUE(collA.isApprox(collB))
+          << "Collision geometry mismatch at index " << i << ":\n"
+          << "- refCollision:\n"
+          << "  - type     : " << static_cast<int>(collA.type) << "\n"
+          << "  - radius_0 : " << collA.radius.x() << "\n"
+          << "  - radius_1 : " << collA.radius.y() << "\n"
+          << "  - radii    : " << collA.ellipsoidRadii.transpose() << "\n"
+          << "  - half_ext : " << collA.boxHalfExtents.transpose() << "\n"
+          << "  - length   : " << collA.length << "\n"
+          << "  - parent   : " << collA.parent << "\n"
+          << "  - transform:\n"
+          << collA.transformation.toMatrix() << "\n"
+          << "- collision:\n"
+          << "  - type     : " << static_cast<int>(collB.type) << "\n"
+          << "  - radius_0 : " << collB.radius.x() << "\n"
+          << "  - radius_1 : " << collB.radius.y() << "\n"
+          << "  - radii    : " << collB.ellipsoidRadii.transpose() << "\n"
+          << "  - half_ext : " << collB.boxHalfExtents.transpose() << "\n"
+          << "  - length   : " << collB.length << "\n"
+          << "  - parent   : " << collB.parent << "\n"
+          << "  - transform:\n"
+          << collB.transformation.toMatrix() << std::endl;
     }
+  }
+}
+
+void comparePhysicalProperties(
+    const PhysicalProperties& refProperties,
+    const PhysicalProperties& properties) {
+  ASSERT_EQ(refProperties.size(), properties.size());
+
+  // Match entries by joint name rather than by position: the save/load order is not guaranteed to
+  // be preserved across formats (e.g. USD traversal order can differ from insertion order).
+  std::unordered_map<std::string, const JointPhysicalProperties*> propertiesByJoint;
+  for (const auto& entry : properties) {
+    propertiesByJoint[entry.jointName] = &entry;
+  }
+
+  for (const auto& refEntry : refProperties) {
+    const auto entryIt = propertiesByJoint.find(refEntry.jointName);
+    ASSERT_NE(entryIt, propertiesByJoint.end())
+        << "Missing physical properties for joint '" << refEntry.jointName << "'";
+    const auto& entry = *entryIt->second;
+    EXPECT_EQ(refEntry.jointIndex, entry.jointIndex);
+    EXPECT_FLOAT_EQ(refEntry.mass, entry.mass);
+    EXPECT_TRUE(refEntry.centerOfMassOffset.isApprox(
+        entry.centerOfMassOffset, kPhysicalPropertiesTolerance))
+        << "Physical center-of-mass offset for joint '" << refEntry.jointName << "' is not equal:\n"
+        << "- Expected: " << refEntry.centerOfMassOffset.transpose() << "\n"
+        << "- Actual  : " << entry.centerOfMassOffset.transpose() << "\n";
+    EXPECT_TRUE(refEntry.inertia.isApprox(entry.inertia, kPhysicalPropertiesTolerance))
+        << "Physical inertia for joint '" << refEntry.jointName << "' is not equal:\n"
+        << "- Expected:\n"
+        << refEntry.inertia << "\n"
+        << "- Actual:\n"
+        << entry.inertia << "\n";
+    EXPECT_TRUE(
+        refEntry.inertiaRotation.isApprox(entry.inertiaRotation, kPhysicalPropertiesTolerance))
+        << "Physical inertia rotation for joint '" << refEntry.jointName << "' is not equal:\n"
+        << "- Expected: " << refEntry.inertiaRotation.coeffs().transpose() << "\n"
+        << "- Actual  : " << entry.inertiaRotation.coeffs().transpose() << "\n";
   }
 }
 
@@ -195,7 +273,8 @@ void compareChars(
     const Character& refChar,
     const Character& character,
     const bool withMesh,
-    const bool withParameterTransform) {
+    const bool withParameterTransform,
+    const bool withPhysicalProperties) {
   ASSERT_EQ(refChar.name, character.name);
   const auto& refJoints = refChar.skeleton.joints;
   const auto& joints = character.skeleton.joints;
@@ -231,6 +310,9 @@ void compareChars(
         << character.inverseBindPose[i].matrix() << std::endl;
   }
   EXPECT_EQ(refChar.jointMap, character.jointMap);
+  if (withPhysicalProperties) {
+    comparePhysicalProperties(refChar.physicalProperties, character.physicalProperties);
+  }
 
   if (withMesh) {
     auto ptrValEq = [](auto& l, auto& r) {

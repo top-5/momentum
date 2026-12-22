@@ -54,6 +54,50 @@ using SequenceSolverOptions_const_u = ::std::unique_ptr<const SequenceSolverOpti
 using SequenceSolverOptions_const_w = ::std::weak_ptr<const SequenceSolverOptions>;
 
 template <typename T>
+struct JointToJointSequenceConstraintT;
+using JointToJointSequenceConstraint = JointToJointSequenceConstraintT<float>;
+using JointToJointSequenceConstraintd = JointToJointSequenceConstraintT<double>;
+
+using JointToJointSequenceConstraint_p = ::std::shared_ptr<JointToJointSequenceConstraint>;
+using JointToJointSequenceConstraint_u = ::std::unique_ptr<JointToJointSequenceConstraint>;
+using JointToJointSequenceConstraint_w = ::std::weak_ptr<JointToJointSequenceConstraint>;
+using JointToJointSequenceConstraint_const_p =
+    ::std::shared_ptr<const JointToJointSequenceConstraint>;
+using JointToJointSequenceConstraint_const_u =
+    ::std::unique_ptr<const JointToJointSequenceConstraint>;
+using JointToJointSequenceConstraint_const_w =
+    ::std::weak_ptr<const JointToJointSequenceConstraint>;
+
+using JointToJointSequenceConstraintd_p = ::std::shared_ptr<JointToJointSequenceConstraintd>;
+using JointToJointSequenceConstraintd_u = ::std::unique_ptr<JointToJointSequenceConstraintd>;
+using JointToJointSequenceConstraintd_w = ::std::weak_ptr<JointToJointSequenceConstraintd>;
+using JointToJointSequenceConstraintd_const_p =
+    ::std::shared_ptr<const JointToJointSequenceConstraintd>;
+using JointToJointSequenceConstraintd_const_u =
+    ::std::unique_ptr<const JointToJointSequenceConstraintd>;
+using JointToJointSequenceConstraintd_const_w =
+    ::std::weak_ptr<const JointToJointSequenceConstraintd>;
+
+template <typename T>
+struct PositionSequenceConstraintT;
+using PositionSequenceConstraint = PositionSequenceConstraintT<float>;
+using PositionSequenceConstraintd = PositionSequenceConstraintT<double>;
+
+using PositionSequenceConstraint_p = ::std::shared_ptr<PositionSequenceConstraint>;
+using PositionSequenceConstraint_u = ::std::unique_ptr<PositionSequenceConstraint>;
+using PositionSequenceConstraint_w = ::std::weak_ptr<PositionSequenceConstraint>;
+using PositionSequenceConstraint_const_p = ::std::shared_ptr<const PositionSequenceConstraint>;
+using PositionSequenceConstraint_const_u = ::std::unique_ptr<const PositionSequenceConstraint>;
+using PositionSequenceConstraint_const_w = ::std::weak_ptr<const PositionSequenceConstraint>;
+
+using PositionSequenceConstraintd_p = ::std::shared_ptr<PositionSequenceConstraintd>;
+using PositionSequenceConstraintd_u = ::std::unique_ptr<PositionSequenceConstraintd>;
+using PositionSequenceConstraintd_w = ::std::weak_ptr<PositionSequenceConstraintd>;
+using PositionSequenceConstraintd_const_p = ::std::shared_ptr<const PositionSequenceConstraintd>;
+using PositionSequenceConstraintd_const_u = ::std::unique_ptr<const PositionSequenceConstraintd>;
+using PositionSequenceConstraintd_const_w = ::std::weak_ptr<const PositionSequenceConstraintd>;
+
+template <typename T>
 class AccelerationSequenceErrorFunctionT;
 using AccelerationSequenceErrorFunction = AccelerationSequenceErrorFunctionT<float>;
 using AccelerationSequenceErrorFunctiond = AccelerationSequenceErrorFunctionT<double>;
@@ -129,6 +173,31 @@ using JerkSequenceErrorFunctiond_const_u = ::std::unique_ptr<const JerkSequenceE
 using JerkSequenceErrorFunctiond_const_w = ::std::weak_ptr<const JerkSequenceErrorFunctiond>;
 
 template <typename T>
+class JointToJointSequenceErrorFunctionT;
+using JointToJointSequenceErrorFunction = JointToJointSequenceErrorFunctionT<float>;
+using JointToJointSequenceErrorFunctiond = JointToJointSequenceErrorFunctionT<double>;
+
+using JointToJointSequenceErrorFunction_p = ::std::shared_ptr<JointToJointSequenceErrorFunction>;
+using JointToJointSequenceErrorFunction_u = ::std::unique_ptr<JointToJointSequenceErrorFunction>;
+using JointToJointSequenceErrorFunction_w = ::std::weak_ptr<JointToJointSequenceErrorFunction>;
+using JointToJointSequenceErrorFunction_const_p =
+    ::std::shared_ptr<const JointToJointSequenceErrorFunction>;
+using JointToJointSequenceErrorFunction_const_u =
+    ::std::unique_ptr<const JointToJointSequenceErrorFunction>;
+using JointToJointSequenceErrorFunction_const_w =
+    ::std::weak_ptr<const JointToJointSequenceErrorFunction>;
+
+using JointToJointSequenceErrorFunctiond_p = ::std::shared_ptr<JointToJointSequenceErrorFunctiond>;
+using JointToJointSequenceErrorFunctiond_u = ::std::unique_ptr<JointToJointSequenceErrorFunctiond>;
+using JointToJointSequenceErrorFunctiond_w = ::std::weak_ptr<JointToJointSequenceErrorFunctiond>;
+using JointToJointSequenceErrorFunctiond_const_p =
+    ::std::shared_ptr<const JointToJointSequenceErrorFunctiond>;
+using JointToJointSequenceErrorFunctiond_const_u =
+    ::std::unique_ptr<const JointToJointSequenceErrorFunctiond>;
+using JointToJointSequenceErrorFunctiond_const_w =
+    ::std::weak_ptr<const JointToJointSequenceErrorFunctiond>;
+
+template <typename T>
 class SequenceErrorFunctionT;
 using SequenceErrorFunction = SequenceErrorFunctionT<float>;
 using SequenceErrorFunctiond = SequenceErrorFunctionT<double>;
@@ -146,6 +215,39 @@ using SequenceErrorFunctiond_w = ::std::weak_ptr<SequenceErrorFunctiond>;
 using SequenceErrorFunctiond_const_p = ::std::shared_ptr<const SequenceErrorFunctiond>;
 using SequenceErrorFunctiond_const_u = ::std::unique_ptr<const SequenceErrorFunctiond>;
 using SequenceErrorFunctiond_const_w = ::std::weak_ptr<const SequenceErrorFunctiond>;
+
+template <typename T>
+class ModelParametersDifferenceSequenceErrorFunctionT;
+using ModelParametersDifferenceSequenceErrorFunction =
+    ModelParametersDifferenceSequenceErrorFunctionT<float>;
+using ModelParametersDifferenceSequenceErrorFunctiond =
+    ModelParametersDifferenceSequenceErrorFunctionT<double>;
+
+using ModelParametersDifferenceSequenceErrorFunction_p =
+    ::std::shared_ptr<ModelParametersDifferenceSequenceErrorFunction>;
+using ModelParametersDifferenceSequenceErrorFunction_u =
+    ::std::unique_ptr<ModelParametersDifferenceSequenceErrorFunction>;
+using ModelParametersDifferenceSequenceErrorFunction_w =
+    ::std::weak_ptr<ModelParametersDifferenceSequenceErrorFunction>;
+using ModelParametersDifferenceSequenceErrorFunction_const_p =
+    ::std::shared_ptr<const ModelParametersDifferenceSequenceErrorFunction>;
+using ModelParametersDifferenceSequenceErrorFunction_const_u =
+    ::std::unique_ptr<const ModelParametersDifferenceSequenceErrorFunction>;
+using ModelParametersDifferenceSequenceErrorFunction_const_w =
+    ::std::weak_ptr<const ModelParametersDifferenceSequenceErrorFunction>;
+
+using ModelParametersDifferenceSequenceErrorFunctiond_p =
+    ::std::shared_ptr<ModelParametersDifferenceSequenceErrorFunctiond>;
+using ModelParametersDifferenceSequenceErrorFunctiond_u =
+    ::std::unique_ptr<ModelParametersDifferenceSequenceErrorFunctiond>;
+using ModelParametersDifferenceSequenceErrorFunctiond_w =
+    ::std::weak_ptr<ModelParametersDifferenceSequenceErrorFunctiond>;
+using ModelParametersDifferenceSequenceErrorFunctiond_const_p =
+    ::std::shared_ptr<const ModelParametersDifferenceSequenceErrorFunctiond>;
+using ModelParametersDifferenceSequenceErrorFunctiond_const_u =
+    ::std::unique_ptr<const ModelParametersDifferenceSequenceErrorFunctiond>;
+using ModelParametersDifferenceSequenceErrorFunctiond_const_w =
+    ::std::weak_ptr<const ModelParametersDifferenceSequenceErrorFunctiond>;
 
 template <typename T>
 class ModelParametersSequenceErrorFunctionT;
@@ -215,6 +317,30 @@ using MultiposeSolverFunctiond_w = ::std::weak_ptr<MultiposeSolverFunctiond>;
 using MultiposeSolverFunctiond_const_p = ::std::shared_ptr<const MultiposeSolverFunctiond>;
 using MultiposeSolverFunctiond_const_u = ::std::unique_ptr<const MultiposeSolverFunctiond>;
 using MultiposeSolverFunctiond_const_w = ::std::weak_ptr<const MultiposeSolverFunctiond>;
+
+template <typename T>
+class PositionSequenceErrorFunctionT;
+using PositionSequenceErrorFunction = PositionSequenceErrorFunctionT<float>;
+using PositionSequenceErrorFunctiond = PositionSequenceErrorFunctionT<double>;
+
+using PositionSequenceErrorFunction_p = ::std::shared_ptr<PositionSequenceErrorFunction>;
+using PositionSequenceErrorFunction_u = ::std::unique_ptr<PositionSequenceErrorFunction>;
+using PositionSequenceErrorFunction_w = ::std::weak_ptr<PositionSequenceErrorFunction>;
+using PositionSequenceErrorFunction_const_p =
+    ::std::shared_ptr<const PositionSequenceErrorFunction>;
+using PositionSequenceErrorFunction_const_u =
+    ::std::unique_ptr<const PositionSequenceErrorFunction>;
+using PositionSequenceErrorFunction_const_w = ::std::weak_ptr<const PositionSequenceErrorFunction>;
+
+using PositionSequenceErrorFunctiond_p = ::std::shared_ptr<PositionSequenceErrorFunctiond>;
+using PositionSequenceErrorFunctiond_u = ::std::unique_ptr<PositionSequenceErrorFunctiond>;
+using PositionSequenceErrorFunctiond_w = ::std::weak_ptr<PositionSequenceErrorFunctiond>;
+using PositionSequenceErrorFunctiond_const_p =
+    ::std::shared_ptr<const PositionSequenceErrorFunctiond>;
+using PositionSequenceErrorFunctiond_const_u =
+    ::std::unique_ptr<const PositionSequenceErrorFunctiond>;
+using PositionSequenceErrorFunctiond_const_w =
+    ::std::weak_ptr<const PositionSequenceErrorFunctiond>;
 
 template <typename T>
 class SequenceCholeskySolverT;

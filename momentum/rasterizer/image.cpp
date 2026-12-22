@@ -141,7 +141,7 @@ void alphaMatte(Span2f zBuffer, Span3f rgbBuffer, Span<T, 3> tgtImage, float alp
 
   // Temporary buffer for accumulating one row in:
   std::vector<float, momentum::AlignedAllocator<float, kSimdAlignment>> tempBuffer(
-      4 * paddedWidthSupersampled);
+      4 * padImageWidthForRasterizer(paddedWidthSupersampled));
 
   for (index_t iTgtRow = 0; iTgtRow < imageHeightDownsampled; ++iTgtRow) {
     // First walk through the downsample rows vertically and sum into the temp buffer:
@@ -166,7 +166,7 @@ void alphaMatte(Span2f zBuffer, Span3f rgbBuffer, Span<T, 3> tgtImage, float alp
       drjit::scatter(tempBuffer.data(), rgba, colIndices);
     }
 
-    for (const auto [colIndices, colMask] : drjit::range<IntP>(imageWidthDownsampled)) {
+    for (const auto [colIndices, colMask] : intPacketRange(imageWidthDownsampled)) {
       auto rgba = drjit::zeros<Vector4fP>();
       // Walk through the columns and sum horizontally
       for (int32_t offset = 0; offset < downsampleAmount; ++offset) {
@@ -176,7 +176,7 @@ void alphaMatte(Span2f zBuffer, Span3f rgbBuffer, Span<T, 3> tgtImage, float alp
 
       rgba = drjit::clip(rgba * denom, 0.0f, 1.0f);
       // apply global alpha:
-      rgba.w() *= alpha;
+      rgba *= alpha;
 
       // Check if target image is contiguous for optimization
       const bool tgtContiguous = isContiguous(tgtImage);

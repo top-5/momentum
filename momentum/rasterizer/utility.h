@@ -10,12 +10,14 @@
 #include <drjit/array.h>
 #include <drjit/fwd.h>
 #include <drjit/matrix.h>
+#include <drjit/util.h>
 #include <mdspan/mdspan.hpp>
 #include <momentum/common/exception.h>
 #include <momentum/rasterizer/fwd.h>
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 #include <array>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <utility>
@@ -25,7 +27,76 @@ namespace momentum::rasterizer {
 
 using index_t = std::ptrdiff_t;
 
-// Actual implementations
+// drjit::range<IntP>() assumes IntP is a packed SIMD type. Use it only in
+// SIMD builds; scalar/non-SIMD builds need explicit packet iteration.
+#if defined(MOMENTUM_ENABLE_SIMD) && MOMENTUM_ENABLE_SIMD
+/// Returns integer packet indices and validity masks for rasterizer primitive loops.
+inline auto intPacketRange(index_t count) {
+  static_assert(IntP::IsPacked, "MOMENTUM_ENABLE_SIMD requires packed Dr.Jit IntP packets.");
+  return drjit::range<IntP>(count);
+}
+#else
+/// Scalar fallback range yielding IntP index packets and validity masks.
+class ScalarIntPacketRange {
+ public:
+  /// Creates a range over integer indices in [0, count).
+  explicit ScalarIntPacketRange(index_t count) : count_(count) {
+    MT_THROW_IF(
+        count < 0 || count > std::numeric_limits<int>::max(),
+        "Packet range count {} is outside the supported int range.",
+        count);
+  }
+
+  /// Iterator for ScalarIntPacketRange.
+  class Iterator {
+   public:
+    /// Creates an iterator at a packet base offset.
+    Iterator(index_t base, index_t count) : base_(base), count_(count) {}
+
+    /// Returns true when the iterator has not reached the end sentinel.
+    bool operator!=(const Iterator& other) const {
+      return base_ != other.base_;
+    }
+
+    /// Advances to the next packet of indices.
+    Iterator& operator++() {
+      base_ += static_cast<index_t>(kSimdPacketSize);
+      return *this;
+    }
+
+    /// Returns the current index packet and a mask for lanes below count.
+    auto operator*() const {
+      const IntP indices = IntP(static_cast<int>(base_)) + drjit::arange<IntP>();
+      const auto mask = indices < IntP(static_cast<int>(count_));
+      return std::pair{indices, mask};
+    }
+
+   private:
+    index_t base_;
+    index_t count_;
+  };
+
+  /// Returns an iterator for the first packet.
+  Iterator begin() const {
+    return Iterator(0, count_);
+  }
+
+  /// Returns the sentinel iterator after the final packet.
+  Iterator end() const {
+    constexpr index_t kPacketSize = static_cast<index_t>(kSimdPacketSize);
+    const index_t endBase = ((count_ + kPacketSize - 1) / kPacketSize) * kPacketSize;
+    return Iterator(endBase, count_);
+  }
+
+ private:
+  index_t count_;
+};
+
+/// Returns integer packet indices and validity masks for scalar rasterizer builds.
+inline ScalarIntPacketRange intPacketRange(index_t count) {
+  return ScalarIntPacketRange(count);
+}
+#endif
 
 template <std::size_t R>
 std::string formatTensorSizes(const std::array<index_t, R>& extents) {
@@ -263,10 +334,12 @@ inline auto extractSingleElement(const FloatP& vec, int index) {
 class SimdCamera {
  public:
   // Camera that operates on drjit::Vector3fP.
-  SimdCamera(const Camera& camera, Eigen::Matrix4f modelMatrix, Eigen::Vector2f imageOffset)
-      : _modelMatrix(modelMatrix),
-        _imageOffset(std::move(imageOffset)),
-        _intrinsics(camera.intrinsicsModel()),
+  SimdCamera(
+      const Camera& camera,
+      const Eigen::Matrix4f& modelMatrix,
+      const Eigen::Vector2f& imageOffset)
+      : _intrinsics(camera.intrinsicsModel()),
+        _imageOffset(imageOffset),
         _modelToWorld_rotation(toEnokiMat(modelMatrix.topLeftCorner<3, 3>())),
         _modelToWorld_translation(toEnokiVec(modelMatrix.block<3, 1>(0, 3))),
         _modelToWorld_row3(toEnokiVec(modelMatrix.block<1, 3>(3, 0))),
@@ -321,7 +394,16 @@ class SimdCamera {
   }
 
   [[nodiscard]] auto eyeToWindow(const Vector3fP& p_eye) const {
-    return _intrinsics->project(p_eye);
+    auto result = _intrinsics->project(p_eye);
+    result.first.x() += _imageOffset.x();
+    result.first.y() += _imageOffset.y();
+    return result;
+  }
+
+  [[nodiscard]] std::pair<Eigen::Vector3f, bool> eyeToWindow(const Eigen::Vector3f& p_eye) const {
+    auto result = _intrinsics->project(p_eye);
+    result.first.head<2>() += _imageOffset;
+    return result;
   }
 
   [[nodiscard]] auto worldToWindow(const Vector3fP& p_world) const {
@@ -329,9 +411,8 @@ class SimdCamera {
   }
 
  private:
-  const Eigen::Matrix4f _modelMatrix;
-  const Eigen::Vector2f _imageOffset;
   std::shared_ptr<const momentum::IntrinsicsModelT<float>> _intrinsics;
+  const Eigen::Vector2f _imageOffset;
 
   const Matrix3f _modelToWorld_rotation;
   const Vector3f _modelToWorld_translation;

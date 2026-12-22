@@ -15,11 +15,14 @@ include(GNUInstallDirs)
 
 find_package(drjit CONFIG REQUIRED)
 find_package(Eigen3 CONFIG REQUIRED)
-if(DEFINED Eigen3_VERSION AND Eigen3_VERSION VERSION_LESS 3.4.0)
-  message(FATAL_ERROR "axel requires Eigen 3.4.0 or newer; found ${Eigen3_VERSION}")
+if(DEFINED Eigen3_VERSION AND
+   (Eigen3_VERSION VERSION_LESS 5.0.0 OR Eigen3_VERSION VERSION_GREATER_EQUAL 5.1.0))
+  message(FATAL_ERROR "axel requires Eigen 5.0.x; found ${Eigen3_VERSION}")
 endif()
 find_package(Microsoft.GSL CONFIG REQUIRED)
-find_package(Dispenso CONFIG REQUIRED)
+if(NOT MOMENTUM_SINGLE_THREADED)
+  find_package(Dispenso CONFIG REQUIRED)
+endif()
 find_package(nlohmann_json CONFIG REQUIRED)
 
 #===============================================================================
@@ -85,10 +88,17 @@ target_link_libraries(${target_name}
   PUBLIC
     Eigen3::Eigen
     Microsoft.GSL::GSL
-    Dispenso::dispenso
     drjit
+    # DrJit's debug assertions emit jit_raise references when NDEBUG is unset.
+    $<$<CONFIG:Debug>:drjit-core>
     nlohmann_json::nlohmann_json
 )
+
+if(MOMENTUM_SINGLE_THREADED)
+  target_compile_definitions(${target_name} PUBLIC AXEL_NO_DISPENSO)
+else()
+  target_link_libraries(${target_name} PUBLIC Dispenso::dispenso)
+endif()
 
 if(MSVC)
   set_target_properties(${target_name} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)

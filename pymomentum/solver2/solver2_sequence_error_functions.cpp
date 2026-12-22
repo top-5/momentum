@@ -6,11 +6,14 @@
  */
 
 #include <momentum/character/character.h>
+#include <momentum/character/sdf_collision_geometry.h>
 #include <momentum/character/skeleton.h>
 #include <momentum/character/skeleton_state.h>
 #include <momentum/character_sequence_solver/acceleration_sequence_error_function.h>
 #include <momentum/character_sequence_solver/jerk_sequence_error_function.h>
+#include <momentum/character_sequence_solver/joint_to_joint_sequence_error_function.h>
 #include <momentum/character_sequence_solver/model_parameters_sequence_error_function.h>
+#include <momentum/character_sequence_solver/sdf_collision_sequence_error_function.h>
 #include <momentum/character_sequence_solver/sequence_solver.h>
 #include <momentum/character_sequence_solver/state_sequence_error_function.h>
 #include <momentum/character_sequence_solver/velocity_magnitude_sequence_error_function.h>
@@ -21,6 +24,7 @@
 #include <pybind11/stl.h>
 #include <Eigen/Core>
 
+#include <pymomentum/python_utility/eigen_quaternion.h>
 #include <pymomentum/solver2/solver2_sequence_error_functions.h>
 #include <pymomentum/solver2/solver2_utility.h>
 
@@ -34,7 +38,9 @@ void addSequenceErrorFunctions(pybind11::module_& m) {
       mm::AccelerationSequenceErrorFunction,
       mm::SequenceErrorFunction,
       std::shared_ptr<mm::AccelerationSequenceErrorFunction>>(
-      m, "AccelerationSequenceErrorFunction")
+      m,
+      "AccelerationSequenceErrorFunction",
+      R"(A sequence error function that penalizes deviation of joint accelerations from a target acceleration (zero by default), computed over three consecutive frames.)")
       .def(
           py::init<>([](const mm::Character& character,
                         float weight,
@@ -109,7 +115,10 @@ from a target acceleration, which is useful for:
   py::class_<
       mm::JerkSequenceErrorFunction,
       mm::SequenceErrorFunction,
-      std::shared_ptr<mm::JerkSequenceErrorFunction>>(m, "JerkSequenceErrorFunction")
+      std::shared_ptr<mm::JerkSequenceErrorFunction>>(
+      m,
+      "JerkSequenceErrorFunction",
+      R"(A sequence error function that penalizes deviation of joint jerk (third derivative of position) from a target jerk (zero by default), computed over four consecutive frames.)")
       .def(
           py::init<>([](const mm::Character& character,
                         float weight,
@@ -185,7 +194,9 @@ from a target jerk, which is useful for:
       mm::VelocityMagnitudeSequenceErrorFunction,
       mm::SequenceErrorFunction,
       std::shared_ptr<mm::VelocityMagnitudeSequenceErrorFunction>>(
-      m, "VelocityMagnitudeSequenceErrorFunction")
+      m,
+      "VelocityMagnitudeSequenceErrorFunction",
+      R"(A sequence error function that penalizes deviation of per-joint speed between consecutive frames from a target speed.)")
       .def(
           py::init<>([](const mm::Character& character,
                         float weight,
@@ -273,9 +284,100 @@ the gradient contribution is set to zero.
           "Returns the per-joint target speeds.");
 
   py::class_<
+      mm::JointToJointSequenceErrorFunction,
+      mm::SequenceErrorFunction,
+      std::shared_ptr<mm::JointToJointSequenceErrorFunction>>(
+      m,
+      "JointToJointSequenceErrorFunction",
+      R"(A sequence error function that penalizes frame-to-frame changes in the relative position and orientation between pairs of joints.)")
+      .def(
+          py::init<>([](const mm::Character& character,
+                        float weight,
+                        float positionWeight,
+                        float orientationWeight) {
+            validateWeight(weight, "weight");
+            validateWeight(positionWeight, "position_weight");
+            validateWeight(orientationWeight, "orientation_weight");
+
+            auto result = std::make_shared<mm::JointToJointSequenceErrorFunction>(character);
+            result->setWeight(weight);
+            result->setPositionWeight(positionWeight);
+            result->setOrientationWeight(orientationWeight);
+
+            return result;
+          }),
+          R"(A sequence error function that penalizes frame-to-frame changes in the relative
+transform between two joints.
+
+For each constraint with source joint A and reference joint B, this function computes
+the relative transform at two consecutive frames and penalizes any change between them:
+
+- Position error: ``relPos_{i+1} - relPos_i``
+- Orientation error: ``relRot_{i+1} - relRot_i``
+
+This keeps the relative transform (e.g. a hand's grip on an object) stable from frame
+to frame.
+
+:param character: The character to use.
+:param weight: The weight of the error function. Defaults to 1.0.
+:param position_weight: The weight of the position error. Defaults to 1.0.
+:param orientation_weight: The weight of the orientation error. Defaults to 1.0.)",
+          py::arg("character"),
+          py::kw_only(),
+          py::arg("weight") = 1.0f,
+          py::arg("position_weight") = 1.0f,
+          py::arg("orientation_weight") = 1.0f)
+      .def(
+          "add_constraint",
+          [](mm::JointToJointSequenceErrorFunction& self,
+             size_t sourceJoint,
+             size_t referenceJoint,
+             float constraintWeight,
+             const std::string& name) {
+            self.addConstraint(sourceJoint, referenceJoint, constraintWeight, name);
+          },
+          R"(Add a constraint between two joints.
+
+:param source_joint: Index of the source joint (the joint whose relative pose is tracked).
+:param reference_joint: Index of the reference joint (the frame of reference).
+:param weight: Weight for this constraint. Defaults to 1.0.
+:param name: Name for debugging. Defaults to empty string.)",
+          py::arg("source_joint"),
+          py::arg("reference_joint"),
+          py::kw_only(),
+          py::arg("weight") = 1.0f,
+          py::arg("name") = "")
+      .def(
+          "clear_constraints",
+          &mm::JointToJointSequenceErrorFunction::clearConstraints,
+          "Clears all constraints from the error function.")
+      .def_property_readonly(
+          "num_constraints",
+          &mm::JointToJointSequenceErrorFunction::getNumConstraints,
+          "Returns the number of constraints.")
+      .def_property(
+          "weight",
+          &mm::JointToJointSequenceErrorFunction::getWeight,
+          &mm::JointToJointSequenceErrorFunction::setWeight,
+          "The weight applied to the error function.")
+      .def_property(
+          "position_weight",
+          &mm::JointToJointSequenceErrorFunction::getPositionWeight,
+          &mm::JointToJointSequenceErrorFunction::setPositionWeight,
+          "The weight of the position error.")
+      .def_property(
+          "orientation_weight",
+          &mm::JointToJointSequenceErrorFunction::getOrientationWeight,
+          &mm::JointToJointSequenceErrorFunction::setOrientationWeight,
+          "The weight of the orientation error.");
+
+  py::class_<
       mm::StateSequenceErrorFunction,
       mm::SequenceErrorFunction,
-      std::shared_ptr<mm::StateSequenceErrorFunction>>(m, "StateSequenceErrorFunction")
+      std::shared_ptr<mm::StateSequenceErrorFunction>>(
+      m,
+      "StateSequenceErrorFunction",
+      R"(A sequence error function that penalizes frame-to-frame changes in global joint positions and rotations, optionally relative to a target per-joint offset (see :meth:`set_target_state`).)")
       .def(
           py::init<>([](const mm::Character& character,
                         float weight,
@@ -353,7 +455,9 @@ the gradient contribution is set to zero.
       mm::ModelParametersSequenceErrorFunction,
       mm::SequenceErrorFunction,
       std::shared_ptr<mm::ModelParametersSequenceErrorFunction>>(
-      m, "ModelParametersSequenceErrorFunction")
+      m,
+      "ModelParametersSequenceErrorFunction",
+      R"(A sequence error function that penalizes frame-to-frame changes in model parameters.)")
       .def(
           py::init<>([](const mm::Character& character,
                         float weight,
@@ -385,7 +489,12 @@ the gradient contribution is set to zero.
           py::arg("weight") = 1.0f,
           py::arg("target_weights") = std::optional<Eigen::VectorXf>{});
 
-  py::class_<mm::VertexVelocityConstraintT<float>>(m, "VertexVelocityConstraint")
+  py::class_<mm::VertexVelocityConstraintT<float>>(
+      m,
+      "VertexVelocityConstraint",
+      R"(A single vertex velocity constraint: a mesh vertex and its target frame-to-frame velocity.
+
+Instances are read-only and are returned by the ``constraints`` property of :class:`VertexSequenceErrorFunction`.)")
       .def(
           "__repr__",
           [](const mm::VertexVelocityConstraintT<float>& self) {
@@ -411,7 +520,10 @@ the gradient contribution is set to zero.
   py::class_<
       mm::VertexSequenceErrorFunctionT<float>,
       mm::SequenceErrorFunction,
-      std::shared_ptr<mm::VertexSequenceErrorFunctionT<float>>>(m, "VertexSequenceErrorFunction")
+      std::shared_ptr<mm::VertexSequenceErrorFunctionT<float>>>(
+      m,
+      "VertexSequenceErrorFunction",
+      R"(A sequence error function that penalizes deviation of mesh vertex velocities between consecutive frames from target velocities.)")
       .def(
           "__repr__",
           [](const mm::VertexSequenceErrorFunctionT<float>& self) {
@@ -514,6 +626,57 @@ motion in animations, cloth simulation, or any scenario where smooth vertex move
           &mm::VertexSequenceErrorFunctionT<float>::getWeight,
           &mm::VertexSequenceErrorFunctionT<float>::setWeight,
           "The weight applied to the error function.");
+
+  py::class_<
+      mm::SDFCollisionSequenceErrorFunctionT<float>,
+      mm::SequenceErrorFunction,
+      std::shared_ptr<mm::SDFCollisionSequenceErrorFunctionT<float>>>(
+      m,
+      "SDFCollisionSequenceErrorFunction",
+      R"(A sequence error function that penalizes mesh vertices sweeping through SDF colliders between consecutive frames, which a per-frame collision check can miss.)")
+      .def(
+          "__repr__",
+          [](const mm::SDFCollisionSequenceErrorFunctionT<float>& self) {
+            return fmt::format("SDFCollisionSequenceErrorFunction(weight={})", self.getWeight());
+          })
+      .def(
+          py::init<>([](const mm::Character& character,
+                        std::vector<mm::SDFColliderT<float>> sdfColliders,
+                        const std::vector<int>& participatingVertices,
+                        const std::vector<float>& vertexWeights,
+                        float weight) {
+            validateWeight(weight, "weight");
+            auto result = std::make_shared<mm::SDFCollisionSequenceErrorFunctionT<float>>(
+                character, sdfColliders, participatingVertices, vertexWeights);
+            result->setWeight(weight);
+            return result;
+          }),
+          R"(A sequence error function that penalizes a mesh vertex sweeping through an SDF collider between two consecutive frames.
+
+The single-frame :class:`SDFCollisionErrorFunction` only sees penetration at each sampled pose, so a vertex moving fast enough to pass entirely through a thin collider (e.g. a finger) in one timestep is never penalized -- it "tunnels". This function closes that gap by sweeping the straight segment connecting a vertex's positions at consecutive frames and penalizing the deepest penetration that segment reaches inside a collider. It spans two frames and is added to a :class:`SequenceSolverFunction` with :meth:`SequenceSolverFunction.add_sequence_error_function`.
+
+:param character: The character containing skeleton, mesh, and skin weights.
+:param sdf_colliders: List of :class:`pymomentum.geometry.SDFCollider` objects to sweep against.
+:param participating_vertices: Vertex indices to include in collision testing (empty = all vertices).
+:param vertex_weights: Per-vertex collision weights (empty = uniform weight of 1.0).
+:param weight: The weight applied to the error function.)",
+          py::keep_alive<1, 2>(),
+          py::arg("character"),
+          py::arg("sdf_colliders"),
+          py::arg("participating_vertices") = std::vector<int>{},
+          py::arg("vertex_weights") = std::vector<float>{},
+          py::kw_only(),
+          py::arg("weight") = 1.0f)
+      .def_property(
+          "weight",
+          &mm::SDFCollisionSequenceErrorFunctionT<float>::getWeight,
+          &mm::SDFCollisionSequenceErrorFunctionT<float>::setWeight,
+          "The weight applied to the error function.")
+      .def_property_readonly(
+          "character",
+          &mm::SDFCollisionSequenceErrorFunctionT<float>::getCharacter,
+          "Returns the character used by this error function.",
+          py::return_value_policy::reference_internal);
 }
 
 } // namespace pymomentum

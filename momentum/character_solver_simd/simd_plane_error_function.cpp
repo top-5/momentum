@@ -13,11 +13,10 @@
 #include "momentum/character/skeleton.h"
 #include "momentum/character/skeleton_state.h"
 #include "momentum/common/checks.h"
+#include "momentum/common/parallel.h"
 #include "momentum/common/profile.h"
 #include "momentum/math/constants.h"
 #include "momentum/simd/simd.h"
-
-#include <dispenso/parallel_for.h>
 
 #include <numeric>
 #include <tuple>
@@ -62,7 +61,7 @@ void SimdPlaneConstraints::addConstraint(
     const Vector3f& targetNormal,
     const float targetOffset,
     const float targetWeight) {
-  MT_CHECK(jointIndex < constraintCount.size());
+  MT_CHECK(jointIndex < static_cast<size_t>(numJoints));
 
   // add the constraint to the corresponding arrays of the jointIndex if there's enough space
   uint32_t index = 0;
@@ -185,9 +184,9 @@ double SimdPlaneErrorFunction::getGradient(
   std::vector<std::tuple<double, VectorXd>> ets_error_grad;
 
   // Loop over all joints, as these are our base units
-  auto dispensoOptions = dispenso::ParForOptions();
-  dispensoOptions.maxThreads = maxThreads_;
-  dispenso::parallel_for(
+  ParallelForOptions parallelOptions;
+  parallelOptions.maxThreads = maxThreads_;
+  parallelForWithState(
       ets_error_grad,
       [&]() -> std::tuple<double, VectorXd> {
         return {0.0, VectorXd::Zero(parameterTransform_.numAllModelParameters())};
@@ -304,7 +303,7 @@ double SimdPlaneErrorFunction::getGradient(
 
         error_local += drjit::sum(jointError);
       },
-      dispensoOptions);
+      parallelOptions);
 
   double error = 0.0;
   if (!ets_error_grad.empty()) {
@@ -345,9 +344,9 @@ double SimdPlaneErrorFunction::getJacobian(
   std::vector<double> jointErrors(constraints_->numJoints);
 
   // Loop over all joints, as these are our base units
-  auto dispensoOptions = dispenso::ParForOptions();
-  dispensoOptions.maxThreads = maxThreads_;
-  dispenso::parallel_for(
+  ParallelForOptions parallelOptions;
+  parallelOptions.maxThreads = maxThreads_;
+  parallelFor(
       0,
       constraints_->numJoints,
       [&](const size_t jointId) {
@@ -462,9 +461,9 @@ double SimdPlaneErrorFunction::getJacobian(
 
         jointErrors[jointId] += drjit::sum(jointError);
       },
-      dispensoOptions);
+      parallelOptions);
 
-  usedRows = gsl::narrow_cast<int>(jacobian.rows());
+  usedRows = gsl::narrow_cast<int>(jacobianSize_);
 
   // Sum the joint errors for final result
   const double error =
@@ -474,6 +473,7 @@ double SimdPlaneErrorFunction::getJacobian(
 
 size_t SimdPlaneErrorFunction::getJacobianSize() const {
   if (constraints_ == nullptr) {
+    jacobianSize_ = 0;
     return 0;
   }
 
@@ -485,6 +485,7 @@ size_t SimdPlaneErrorFunction::getJacobianSize() const {
     const auto numPackets = (count + kSimdPacketSize - 1) / kSimdPacketSize;
     num += numPackets * kSimdPacketSize;
   }
+  jacobianSize_ = num;
   return num;
 }
 

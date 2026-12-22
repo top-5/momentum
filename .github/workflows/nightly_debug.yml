@@ -1,0 +1,161 @@
+name: Nightly Debug CI
+
+on:
+  schedule:
+    # Run one desktop Debug build per night. Windows gets the extra weekly slot
+    # because the most recent Debug-only breakage was reported there.
+    - cron: '0 4 * * 0,1,4' # Windows Debug: Sun, Mon, Thu
+    - cron: '0 4 * * 2,5' # Ubuntu Debug: Tue, Fri
+    - cron: '0 4 * * 3,6' # macOS Debug: Wed, Sat
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Debug build target to run
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - windows
+          - ubuntu
+          - macos
+
+permissions:
+  contents: read
+
+jobs:
+  momentum-windows-debug:
+    name: nightly-cpp-debug-win
+    if: ${{ github.event.schedule == '0 4 * * 0,1,4' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'windows')) }}
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CMAKE_GENERATOR: Ninja
+      CMAKE_GENERATOR_INSTANCE: ""
+      CMAKE_GENERATOR_PLATFORM: ""
+      CMAKE_GENERATOR_TOOLSET: ""
+      CMAKE_C_COMPILER_LAUNCHER: sccache
+      CMAKE_CXX_COMPILER_LAUNCHER: sccache
+      MOMENTUM_BUILD_PYMOMENTUM: "OFF"
+      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Restore sccache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .sccache
+          key: ${{ github.workflow }}-win-sccache-cpp-debug-${{ hashFiles('pixi.lock', 'CMakeLists.txt', 'cmake/**', 'momentum/**', 'pymomentum/**', 'axel/**') }}
+          restore-keys: |
+            ${{ github.workflow }}-win-sccache-cpp-debug-
+            ${{ github.workflow }}-win-sccache-
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
+        with:
+          cache: true
+
+      - name: Build Momentum Debug
+        run: pixi run build_dev
+
+      - name: Print sccache stats
+        if: always()
+        run: sccache --show-stats
+
+  momentum-ubuntu-debug:
+    name: nightly-cpp-debug-ubuntu
+    if: ${{ github.event.schedule == '0 4 * * 2,5' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'ubuntu')) }}
+    runs-on: ubuntu-latest
+    # A cold Debug build at -j3 can take more than 90 minutes.
+    timeout-minutes: 150
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      MOMENTUM_BUILD_PYMOMENTUM: "OFF"
+      MOMENTUM_ENABLE_SIMD: "ON"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record runner CPU model
+        id: cpu
+        run: |
+          model=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n 1 | tr -cs 'A-Za-z0-9' '-' | sed 's/-$//')
+          test -n "$model" || { echo "::error::lscpu reported no CPU model name"; exit 1; }
+          echo "Runner CPU: $model"
+          echo "model=$model" >> "$GITHUB_OUTPUT"
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          # ccache hashes the expansion of -march=native, so objects built with
+          # it hit only when the runner CPU features match. Keep one archive per
+          # CPU model and restore only this model's archive.
+          key: ${{ github.workflow }}-cpp-debug-ubuntu-${{ steps.cpu.outputs.model }}
+          restore-keys: |
+            ${{ github.workflow }}-cpp-debug-ubuntu-${{ steps.cpu.outputs.model }}
+          # One cold Debug build fills up to 2.0 GB. Leave headroom so the next
+          # build's new objects do not make ccache evict ones it still needs.
+          max-size: 3G
+
+      - name: Reset ccache stats
+        run: ccache --zero-stats
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
+        with:
+          cache: true
+
+      - name: Build Momentum Debug
+        # Debug compiles peak at ~4-6 GB; the default 6 jobs exhaust the 16 GB runner.
+        run: |
+          pixi run build_dev -j3
+
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats --verbose
+
+  momentum-macos-debug:
+    name: nightly-cpp-debug-mac-arm64
+    if: ${{ github.event.schedule == '0 4 * * 3,6' || (github.event_name == 'workflow_dispatch' && (github.event.inputs.target == 'all' || github.event.inputs.target == 'macos')) }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      MOMENTUM_BUILD_PYMOMENTUM: "OFF"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          key: ${{ github.workflow }}-cpp-debug-macos
+          restore-keys: |
+            ${{ github.workflow }}-cpp-debug-macos
+          max-size: 2G
+
+      - name: Install FBX SDK
+        run: |
+          curl -O https://damassets.autodesk.net/content/dam/autodesk/www/files/fbx202037_fbxsdk_clang_mac.pkg.tgz
+          tar -xvf fbx202037_fbxsdk_clang_mac.pkg.tgz
+          sudo installer -pkg fbx202037_fbxsdk_clang_macos.pkg -target /
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
+        with:
+          cache: true
+
+      - name: Build Momentum Debug
+        run: |
+          MOMENTUM_BUILD_WITH_FBXSDK=ON pixi run build_dev
+
+      - name: Print ccache stats
+        if: always()
+        run: ccache -s

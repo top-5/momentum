@@ -13,12 +13,13 @@
 #include <momentum/character_sequence_solver/sequence_error_function.h>
 #include <momentum/character_sequence_solver/sequence_solver.h>
 #include <momentum/character_sequence_solver/sequence_solver_function.h>
-#include <momentum/character_solver/gauss_newton_solver_qr.h>
 #include <momentum/character_solver/skeleton_error_function.h>
 #include <momentum/character_solver/skeleton_solver_function.h>
 #include <momentum/character_solver/transform_pose.h>
 #include <momentum/solver/gauss_newton_solver.h>
+#include <momentum/solver/gauss_newton_solver_qr.h>
 #include <momentum/solver/subset_gauss_newton_solver.h>
+#include <momentum/solver/trust_region_qr.h>
 
 #include <dispenso/parallel_for.h> // @manual
 #include <fmt/format.h>
@@ -273,7 +274,14 @@ accumulation followed by a banded direct solve.)")
 
   // Error functions:
   py::class_<mm::SkeletonErrorFunction, std::shared_ptr<mm::SkeletonErrorFunction>>(
-      m, "SkeletonErrorFunction")
+      m,
+      "SkeletonErrorFunction",
+      R"(Base class for error functions that measure the error of a single character pose.
+
+An error function computes a weighted, sum-of-squares error term from the model parameters of one
+frame.  Error functions are combined into a :class:`SkeletonSolverFunction` (or added to individual
+frames of a :class:`SequenceSolverFunction`) and minimized with one of the :class:`Solver` classes.
+They can also be evaluated directly with :meth:`get_error`, :meth:`get_gradient` and :meth:`get_jacobian`.)")
       .def(
           "__repr__",
           [](const mm::SkeletonErrorFunction& self) {
@@ -285,7 +293,8 @@ accumulation followed by a banded direct solve.)")
           [](mm::SkeletonErrorFunction& self, float weight) {
             validateWeight(weight, "weight");
             self.setWeight(weight);
-          })
+          },
+          "The global weight applied to this error function.  Must be non-negative.")
       .def(
           "get_error",
           [](mm::SkeletonErrorFunction& self, const py::array_t<float>& modelParameters) -> double {
@@ -337,21 +346,33 @@ If you want to compute the gradient of multiple error functions, consider wrappi
               -> std::tuple<Eigen::VectorXf, Eigen::MatrixXf> {
             const auto& pt = self.getParameterTransform();
             auto params = toModelParameters(modelParameters, pt);
-            const momentum::SkeletonState state(pt.apply(params), self.getSkeleton());
 
-            momentum::MeshState meshState;
-            if (self.needsMesh()) {
-              const auto* character = self.getCharacter();
-              MT_THROW_IF(character == nullptr, "Character is null but mesh is required.");
-              meshState.update(params, state, *character);
+            // toModelParameters returns an owned copy, so the heavy jacobian
+            // evaluation below touches no Python state and can run with the GIL
+            // released -- this lets independent error functions be evaluated
+            // concurrently from Python threads.
+            Eigen::VectorXf residual;
+            Eigen::MatrixXf jacobian;
+            {
+              py::gil_scoped_release release;
+              const momentum::SkeletonState state(pt.apply(params), self.getSkeleton());
+
+              momentum::MeshState meshState;
+              if (self.needsMesh()) {
+                const auto* character = self.getCharacter();
+                MT_THROW_IF(character == nullptr, "Character is null but mesh is required.");
+                meshState.update(params, state, *character);
+              }
+
+              const auto jacSize = self.getJacobianSize();
+              Eigen::MatrixXf jacFull = Eigen::MatrixXf::Zero(jacSize, pt.numAllModelParameters());
+              Eigen::VectorXf resFull = Eigen::VectorXf::Zero(jacSize);
+              int usedRows = 0;
+              self.getJacobian(params, state, meshState, jacFull, resFull, usedRows);
+              residual = resFull.head(usedRows);
+              jacobian = jacFull.topRows(usedRows);
             }
-
-            const auto jacSize = self.getJacobianSize();
-            Eigen::MatrixXf jacobian = Eigen::MatrixXf::Zero(jacSize, pt.numAllModelParameters());
-            Eigen::VectorXf residual = Eigen::VectorXf::Zero(jacSize);
-            int usedRows = 0;
-            self.getJacobian(params, state, meshState, jacobian, residual, usedRows);
-            return {residual.head(usedRows), jacobian.topRows(usedRows)};
+            return {residual, jacobian};
           },
           R"(Compute the jacobian and residual for a given set of model parameters.
 
@@ -364,7 +385,13 @@ If you want to compute the jacobian of multiple error functions, consider wrappi
   addErrorFunctions(m);
 
   py::class_<mm::SequenceErrorFunction, std::shared_ptr<mm::SequenceErrorFunction>>(
-      m, "SequenceErrorFunction")
+      m,
+      "SequenceErrorFunction",
+      R"(Base class for error functions that span multiple consecutive frames.
+
+Sequence error functions measure quantities such as velocity, acceleration or frame-to-frame
+change.  They are added to a :class:`SequenceSolverFunction` with
+:meth:`SequenceSolverFunction.add_sequence_error_function` and can be evaluated directly with :meth:`get_error`.)")
       .def(
           "get_error",
           [](mm::SequenceErrorFunction& self, const py::array_t<float>& modelParameters) -> double {
@@ -418,12 +445,18 @@ If you want to compute the jacobian of multiple error functions, consider wrappi
 
   // Solver functions:
   py::class_<mm::SolverFunction, std::shared_ptr<mm::SolverFunction>> solverFunctionClass(
-      m, "SolverFunction");
+      m, "SolverFunction", R"(Base class for the objective functions minimized by a :class:`Solver`.
+
+Use :class:`SkeletonSolverFunction` to solve for a single pose, or :class:`SequenceSolverFunction`
+to solve for a sequence of poses.)");
 
   py::class_<
       mm::SkeletonSolverFunction,
       mm::SolverFunction,
-      std::shared_ptr<mm::SkeletonSolverFunction>>(m, "SkeletonSolverFunction")
+      std::shared_ptr<mm::SkeletonSolverFunction>>(
+      m,
+      "SkeletonSolverFunction",
+      R"(A solver function that sums a set of :class:`SkeletonErrorFunction` objects for a single character pose.)")
       .def(
           "__repr__",
           [](const mm::SkeletonSolverFunction& self) {
@@ -444,6 +477,10 @@ If you want to compute the jacobian of multiple error functions, consider wrappi
                 }
                 return result;
               }),
+          R"(Creates a solver function for a single pose of a character.
+
+:param character: The character to solve for.
+:param error_functions: Error functions to add to the solver function.  Each must have been created for ``character``.)",
           py::keep_alive<1, 2>(),
           py::arg("character"),
           py::arg("error_functions") = std::vector<std::shared_ptr<mm::SkeletonErrorFunction>>())
@@ -453,7 +490,11 @@ If you want to compute the jacobian of multiple error functions, consider wrappi
              std::shared_ptr<mm::SkeletonErrorFunction> errorFunction) {
             validateErrorFunctionMatchesCharacter(self, *errorFunction);
             self.addErrorFunction(errorFunction);
-          })
+          },
+          R"(Adds an error function to the solver function.
+
+:param error_function: The error function to add.  It must have been created for the same character as this solver function.)",
+          py::arg("error_function"))
       .def(
           "clear_error_functions",
           &mm::SkeletonSolverFunction::clearErrorFunctions,
@@ -471,7 +512,8 @@ If you want to compute the jacobian of multiple error functions, consider wrappi
             for (const auto& errorFunction : errorFunctions) {
               self.addErrorFunction(errorFunction);
             }
-          })
+          },
+          "The error functions summed by this solver function.  Assigning a list replaces all existing error functions.")
 
       .def(
           "get_error",
@@ -527,7 +569,10 @@ Note that if you're trying to actually solve a problem using SGD, you should con
   py::class_<
       mm::SequenceSolverFunction,
       mm::SolverFunction,
-      std::shared_ptr<mm::SequenceSolverFunction>>(m, "SequenceSolverFunction")
+      std::shared_ptr<mm::SequenceSolverFunction>>(
+      m,
+      "SequenceSolverFunction",
+      R"(A solver function over a sequence of character poses, combining per-frame :class:`SkeletonErrorFunction` objects with multi-frame :class:`SequenceErrorFunction` objects.  Some model parameters (e.g. identity/scale) can be shared across all frames.)")
       .def(
           py::init<>([](const mm::Character& character,
                         size_t nFrames,
@@ -641,8 +686,11 @@ Note that if you're trying to actually solve a problem using SGD, you should con
           py::arg("frame_idx"));
 
   // Solver options:
-  py::class_<mm::SolverOptions, std::shared_ptr<mm::SolverOptions>>(m, "SolverOptions")
-      .def(py::init<>())
+  py::class_<mm::SolverOptions, std::shared_ptr<mm::SolverOptions>>(
+      m,
+      "SolverOptions",
+      R"(Options shared by all solvers: iteration limits, convergence threshold and verbosity.)")
+      .def(py::init<>(), "Creates options with default values.")
       .def(
           "__repr__",
           [](const mm::SolverOptions& self) {
@@ -673,7 +721,7 @@ Note that if you're trying to actually solve a problem using SGD, you should con
       mm::SolverOptions,
       std::shared_ptr<mm::GaussNewtonSolverBaseOptions>>(
       m, "GaussNewtonSolverBaseOptions", "Base options shared by all Gauss-Newton solver variants")
-      .def(py::init<>())
+      .def(py::init<>(), "Creates options with default values.")
       .def(
           "__repr__",
           [](const mm::GaussNewtonSolverBaseOptions& self) {
@@ -698,20 +746,22 @@ Note that if you're trying to actually solve a problem using SGD, you should con
   py::class_<
       mm::GaussNewtonSolverOptions,
       mm::GaussNewtonSolverBaseOptions,
-      std::shared_ptr<mm::GaussNewtonSolverOptions>>(m, "GaussNewtonSolverOptions")
-      .def(py::init<>())
+      std::shared_ptr<mm::GaussNewtonSolverOptions>>(
+      m, "GaussNewtonSolverOptions", R"(Options specific to :class:`GaussNewtonSolver`.)")
+      .def(py::init<>(), "Creates options with default values.")
       .def(
           "__repr__",
           [](const mm::GaussNewtonSolverOptions& self) {
             return fmt::format(
-                "GaussNewtonSolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, use_block_jtj={})",
+                "GaussNewtonSolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, use_block_jtj={}, use_sparse_jtj={})",
                 self.minIterations,
                 self.maxIterations,
                 self.threshold,
                 boolToString(self.verbose),
                 self.regularization,
                 boolToString(self.doLineSearch),
-                boolToString(self.useBlockJtJ));
+                boolToString(self.useBlockJtJ),
+                boolToString(self.useSparseJtJ));
           })
       .def_readwrite(
           "regularization",
@@ -724,31 +774,68 @@ Note that if you're trying to actually solve a problem using SGD, you should con
       .def_readwrite(
           "use_block_jtj",
           &mm::GaussNewtonSolverOptions::useBlockJtJ,
-          "Uses pre-computed JᵀJ and JᵀR from the solver function");
+          "Uses pre-computed JᵀJ and JᵀR from the solver function")
+      .def_readwrite(
+          "use_sparse_jtj",
+          &mm::GaussNewtonSolverOptions::useSparseJtJ,
+          "Skips zero Jacobian entries when building JᵀJ and JᵀR. The result equals the dense product up to floating-point summation order; faster when most Jacobian entries are zero, as in skeletal problems. Ignored when :attr:`use_block_jtj` is set.");
 
   py::class_<
       mm::GaussNewtonSolverQROptions,
       mm::GaussNewtonSolverBaseOptions,
       std::shared_ptr<mm::GaussNewtonSolverQROptions>>(
       m, "GaussNewtonSolverQROptions", "Options specific to the Gauss-Newton QR solver")
-      .def(py::init<>())
-      .def("__repr__", [](const mm::GaussNewtonSolverQROptions& self) {
-        return fmt::format(
-            "GaussNewtonSolverQROptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={})",
-            self.minIterations,
-            self.maxIterations,
-            self.threshold,
-            boolToString(self.verbose),
-            self.regularization,
-            boolToString(self.doLineSearch));
-      });
+      .def(py::init<>(), "Creates options with default values.")
+      .def(
+          "__repr__",
+          [](const mm::GaussNewtonSolverQROptions& self) {
+            return fmt::format(
+                "GaussNewtonSolverQROptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, use_sparse_qr={})",
+                self.minIterations,
+                self.maxIterations,
+                self.threshold,
+                boolToString(self.verbose),
+                self.regularization,
+                boolToString(self.doLineSearch),
+                boolToString(self.useSparseQR));
+          })
+      .def_readwrite(
+          "use_sparse_qr",
+          &mm::GaussNewtonSolverQROptions::useSparseQR,
+          "Factorizes the whole Jacobian at once with a QR that skips zero entries, eliminating the parameters that affect the fewest Jacobian rows first. The step equals the dense QR step up to floating-point rounding; faster when most Jacobian entries are zero, as in skeletal problems, but stores the whole Jacobian at once.");
+
+  py::class_<
+      mm::TrustRegionQROptions,
+      mm::SolverOptions,
+      std::shared_ptr<mm::TrustRegionQROptions>>(
+      m,
+      "TrustRegionQROptions",
+      R"(Options specific to the :class:`TrustRegionQR` solver.
+
+:ivar trust_region_radius: Initial radius of the trust region in model parameter space.)")
+      .def(py::init<>(), "Creates options with default values.")
+      .def(
+          "__repr__",
+          [](const mm::TrustRegionQROptions& self) {
+            return fmt::format(
+                "TrustRegionQROptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, trust_region_radius={})",
+                self.minIterations,
+                self.maxIterations,
+                self.threshold,
+                boolToString(self.verbose),
+                self.trustRegionRadius_);
+          })
+      .def_readwrite(
+          "trust_region_radius",
+          &mm::TrustRegionQROptions::trustRegionRadius_,
+          "Initial radius of the trust region in model parameter space.  The solver grows or shrinks it each iteration based on how well the Gauss-Newton model predicted the actual error decrease.");
 
   py::class_<
       mm::SubsetGaussNewtonSolverOptions,
       mm::GaussNewtonSolverBaseOptions,
       std::shared_ptr<mm::SubsetGaussNewtonSolverOptions>>(
       m, "SubsetGaussNewtonSolverOptions", "Options specific to the Subset Gauss-Newton solver")
-      .def(py::init<>())
+      .def(py::init<>(), "Creates options with default values.")
       .def("__repr__", [](const mm::SubsetGaussNewtonSolverOptions& self) {
         return fmt::format(
             "SubsetGaussNewtonSolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={})",
@@ -772,7 +859,7 @@ Note that if you're trying to actually solve a problem using SGD, you should con
 :ivar do_line_search: Whether to use backtracking line search during optimization.
 :ivar multithreaded: Whether to enable multithreaded sequence processing.
 :ivar progress_bar: Whether to show a progress bar during optimization.)")
-      .def(py::init<>())
+      .def(py::init<>(), "Creates options with default values.")
       .def_readwrite(
           "regularization",
           &mm::SequenceSolverOptionsBase::regularization,
@@ -795,19 +882,26 @@ Note that if you're trying to actually solve a problem using SGD, you should con
       mm::SequenceSolverOptionsBase,
       std::shared_ptr<mm::SequenceSolverOptions>>(
       m, "SequenceSolverOptions", "Options specific to the sequence solver")
-      .def(py::init<>())
-      .def("__repr__", [](const mm::SequenceSolverOptions& self) {
-        return fmt::format(
-            "SequenceSolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, multithreaded={}, progress_bar={})",
-            self.minIterations,
-            self.maxIterations,
-            self.threshold,
-            boolToString(self.verbose),
-            self.regularization,
-            boolToString(self.doLineSearch),
-            boolToString(self.multithreaded),
-            boolToString(self.progressBar));
-      });
+      .def(py::init<>(), "Creates options with default values.")
+      .def(
+          "__repr__",
+          [](const mm::SequenceSolverOptions& self) {
+            return fmt::format(
+                "SequenceSolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, multithreaded={}, progress_bar={}, use_sparse_qr={})",
+                self.minIterations,
+                self.maxIterations,
+                self.threshold,
+                boolToString(self.verbose),
+                self.regularization,
+                boolToString(self.doLineSearch),
+                boolToString(self.multithreaded),
+                boolToString(self.progressBar),
+                boolToString(self.useSparseQR));
+          })
+      .def_readwrite(
+          "use_sparse_qr",
+          &mm::SequenceSolverOptions::useSparseQR,
+          "Exploit the sparsity of the per-frame Jacobian rows in the banded QR: reduce the rows in tiles that skip zero entries and factorize each frame's parameters starting from those that affect the smallest part of the skeleton. The step equals the dense banded QR step up to floating-point rounding.");
 
   py::class_<
       mm::SequenceCholeskySolverOptions,
@@ -824,13 +918,14 @@ Note that if you're trying to actually solve a problem using SGD, you should con
 :ivar chunk_size: Number of frames to process in each independent accumulation chunk.
 :ivar target_rows_per_jtj_chunk: Target number of Jacobian rows for each local ``J.T @ J`` multiply.
 :ivar use_block_ldlt: Whether to use block LDLT instead of scalar banded LDLT for the linear solve.
-:ivar use_double_precision_normal_equations: Whether to accumulate compact normal equations in double precision.)")
-      .def(py::init<>())
+:ivar use_double_precision_normal_equations: Whether to accumulate compact normal equations in double precision.
+:ivar use_sparse_jtj: Whether to skip zero Jacobian entries when forming the local ``J.T @ J`` and ``J.T @ r``.)")
+      .def(py::init<>(), "Creates options with default values.")
       .def(
           "__repr__",
           [](const mm::SequenceCholeskySolverOptions& self) {
             return fmt::format(
-                "SequenceCholeskySolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, multithreaded={}, progress_bar={}, chunk_size={}, target_rows_per_jtj_chunk={}, use_block_ldlt={}, use_double_precision_normal_equations={})",
+                "SequenceCholeskySolverOptions(min_iterations={}, max_iterations={}, threshold={}, verbose={}, regularization={}, do_line_search={}, multithreaded={}, progress_bar={}, chunk_size={}, target_rows_per_jtj_chunk={}, use_block_ldlt={}, use_double_precision_normal_equations={}, use_sparse_jtj={})",
                 self.minIterations,
                 self.maxIterations,
                 self.threshold,
@@ -842,7 +937,8 @@ Note that if you're trying to actually solve a problem using SGD, you should con
                 self.chunkSize,
                 self.targetRowsPerJtJChunk,
                 boolToString(self.useBlockLdlt),
-                boolToString(self.useDoublePrecisionNormalEquations));
+                boolToString(self.useDoublePrecisionNormalEquations),
+                boolToString(self.useSparseJtJ));
           })
       .def_readwrite(
           "chunk_size",
@@ -859,9 +955,18 @@ Note that if you're trying to actually solve a problem using SGD, you should con
       .def_readwrite(
           "use_double_precision_normal_equations",
           &mm::SequenceCholeskySolverOptions::useDoublePrecisionNormalEquations,
-          "Accumulate compact normal equations in double precision.");
+          "Accumulate compact normal equations in double precision.")
+      .def_readwrite(
+          "use_sparse_jtj",
+          &mm::SequenceCholeskySolverOptions::useSparseJtJ,
+          "Skip zero Jacobian entries when forming the local J.T @ J and J.T @ r. The result equals the dense product up to floating-point summation order; faster when most Jacobian entries are zero, as in skeletal problems.");
 
-  py::class_<mm::Solver, std::shared_ptr<mm::Solver>>(m, "Solver")
+  py::class_<mm::Solver, std::shared_ptr<mm::Solver>>(
+      m, "Solver", R"(Base class for the iterative nonlinear least-squares solvers.
+
+A solver minimizes a :class:`SolverFunction`.  Create one of the concrete solvers
+(e.g. :class:`GaussNewtonSolver`, :class:`GaussNewtonSolverQR`, :class:`SequenceSolver`) and call
+:meth:`solve`.)")
       .def(
           "set_enabled_parameters",
           [](mm::Solver& self, const py::array_t<bool>& activeParams) {
@@ -882,6 +987,12 @@ Note that if you're trying to actually solve a problem using SGD, you should con
             self.solve(parameters);
             return parameters;
           },
+          R"(Runs the solver, starting from the given model parameters.
+
+Only the parameters enabled with :meth:`set_enabled_parameters` (all, by default) are optimized.
+
+:param model_parameters: The initial parameters, of the size the solver function expects (``character.parameter_transform.size()`` for a :class:`SkeletonSolverFunction`).
+:return: The optimized model parameters.)",
           py::arg("model_parameters"))
       .def_property_readonly(
           "per_iteration_errors",
@@ -899,6 +1010,10 @@ Note that if you're trying to actually solve a problem using SGD, you should con
             return std::make_shared<mm::GaussNewtonSolver>(
                 options.value_or(mm::GaussNewtonSolverOptions{}), solverFunction);
           }),
+          R"(Creates a solver for the given solver function.
+
+:param solver_function: The :class:`SolverFunction` to minimize.
+:param options: The :class:`GaussNewtonSolverOptions` to use.  Defaults to ``GaussNewtonSolverOptions()`` if None.)",
           py::keep_alive<1, 2>(),
           py::arg("solver_function"),
           py::arg("options") = std::optional<mm::GaussNewtonSolverOptions>{});
@@ -906,14 +1021,40 @@ Note that if you're trying to actually solve a problem using SGD, you should con
   py::class_<mm::GaussNewtonSolverQR, mm::Solver, std::shared_ptr<mm::GaussNewtonSolverQR>>(
       m, "GaussNewtonSolverQR", "Gauss-Newton solver with QR decomposition")
       .def(
-          py::init<>([](mm::SkeletonSolverFunction* solverFunction,
+          py::init<>([](mm::SolverFunction* solverFunction,
                         const std::optional<mm::GaussNewtonSolverQROptions>& options) {
             return std::make_shared<mm::GaussNewtonSolverQRT<float>>(
                 options.value_or(mm::GaussNewtonSolverQROptions{}), solverFunction);
           }),
+          R"(Creates a solver for the given solver function.
+
+:param solver_function: The :class:`SolverFunction` to minimize.
+:param options: The :class:`GaussNewtonSolverQROptions` to use.  Defaults to ``GaussNewtonSolverQROptions()`` if None.)",
           py::keep_alive<1, 2>(),
           py::arg("solver_function"),
           py::arg("options") = std::optional<mm::GaussNewtonSolverQROptions>{});
+
+  py::class_<mm::TrustRegionQR, mm::Solver, std::shared_ptr<mm::TrustRegionQR>>(
+      m,
+      "TrustRegionQR",
+      R"(Trust region solver for nonlinear least squares, using a QR factorization of the Jacobian.
+
+Each iteration minimizes the Gauss-Newton model of the error within a trust region around the current parameters, finding the Levenberg-Marquardt damping that keeps the step inside the region.  The region grows when the model predicts the error decrease well and shrinks when it does not, so no regularization or line search settings are needed.
+
+Works with any :class:`SolverFunction`, e.g. :class:`SkeletonSolverFunction`.)")
+      .def(
+          py::init<>([](mm::SolverFunction* solverFunction,
+                        const std::optional<mm::TrustRegionQROptions>& options) {
+            return std::make_shared<mm::TrustRegionQR>(
+                options.value_or(mm::TrustRegionQROptions{}), solverFunction);
+          }),
+          py::keep_alive<1, 2>(),
+          R"(Creates a trust region solver.
+
+:param solver_function: The :class:`SolverFunction` to minimize.
+:param options: Solver options; defaults to :class:`TrustRegionQROptions` with default values.)",
+          py::arg("solver_function"),
+          py::arg("options") = std::optional<mm::TrustRegionQROptions>{});
 
   py::class_<mm::SubsetGaussNewtonSolver, mm::Solver, std::shared_ptr<mm::SubsetGaussNewtonSolver>>(
       m,
@@ -925,6 +1066,10 @@ Note that if you're trying to actually solve a problem using SGD, you should con
             return std::make_shared<mm::SubsetGaussNewtonSolver>(
                 options.value_or(mm::SubsetGaussNewtonSolverOptions{}), solverFunction);
           }),
+          R"(Creates a solver for the given solver function.
+
+:param solver_function: The :class:`SolverFunction` to minimize.
+:param options: The :class:`SubsetGaussNewtonSolverOptions` to use.  Defaults to ``SubsetGaussNewtonSolverOptions()`` if None.)",
           py::keep_alive<1, 2>(),
           py::arg("solver_function"),
           py::arg("options") = std::optional<mm::SubsetGaussNewtonSolverOptions>{});
@@ -937,6 +1082,10 @@ Note that if you're trying to actually solve a problem using SGD, you should con
             return std::make_shared<mm::SequenceSolver>(
                 options.value_or(mm::SequenceSolverOptions{}), solverFunction);
           }),
+          R"(Creates a solver for the given solver function.
+
+:param solver_function: The :class:`SequenceSolverFunction` to minimize.
+:param options: The :class:`SequenceSolverOptions` to use.  Defaults to ``SequenceSolverOptions()`` if None.)",
           py::keep_alive<1, 2>(),
           py::arg("solver_function"),
           py::arg("options") = std::optional<mm::SequenceSolverOptions>{});
@@ -957,6 +1106,10 @@ underlying solver object when callers need solver history or timing counters.)")
             return std::make_shared<mm::SequenceCholeskySolver>(
                 options.value_or(mm::SequenceCholeskySolverOptions{}), solverFunction);
           }),
+          R"(Creates a solver for the given solver function.
+
+:param solver_function: The :class:`SequenceSolverFunction` to minimize.
+:param options: The :class:`SequenceCholeskySolverOptions` to use.  Defaults to ``SequenceCholeskySolverOptions()`` if None.)",
           py::keep_alive<1, 2>(),
           py::arg("solver_function"),
           py::arg("options") = std::optional<mm::SequenceCholeskySolverOptions>{})

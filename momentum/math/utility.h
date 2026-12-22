@@ -61,7 +61,10 @@ template <typename T = float>
 
 /// Calculates the pseudo-inverse of a matrix
 ///
-/// Uses singular value decomposition (SVD) to compute the Moore-Penrose pseudo-inverse
+/// Uses singular value decomposition (SVD) to compute the Moore-Penrose pseudo-inverse.
+/// Singular values at or below max(rows, cols) * epsilon * the largest singular value count as
+/// zero, so for a rank-deficient matrix `pseudoInverse(A) * b` is the minimum-norm least-squares
+/// solution, and a zero matrix gets a zero pseudo-inverse.
 /// @tparam T The scalar type
 /// @param mat Input matrix
 /// @return The pseudo-inverse of the input matrix
@@ -189,26 +192,22 @@ template <typename T>
     int axis0,
     int axis1,
     int axis2,
-    EulerConvention convention = EulerConvention::Intrinsic);
+    EulerConvention convention);
 
 /// An optimized version of rotationMatrixToEuler(m, 0, 1, 2, convention) or
 /// rotationMatrixToEuler(m, 2, 1, 0, convention).reverse().
 template <typename T>
-[[nodiscard]] Vector3<T> rotationMatrixToEulerXYZ(
-    const Matrix3<T>& m,
-    EulerConvention convention = EulerConvention::Intrinsic);
+[[nodiscard]] Vector3<T> rotationMatrixToEulerXYZ(const Matrix3<T>& m, EulerConvention convention);
 
 /// An optimized version of rotationMatrixToEuler(m, 2, 1, 0, convention) or
 /// rotationMatrixToEuler(m, 0, 1, 2, convention).reverse().
 template <typename T>
-[[nodiscard]] Vector3<T> rotationMatrixToEulerZYX(
-    const Matrix3<T>& m,
-    EulerConvention convention = EulerConvention::Intrinsic);
+[[nodiscard]] Vector3<T> rotationMatrixToEulerZYX(const Matrix3<T>& m, EulerConvention convention);
 
 /// Fits a two-axis Euler rotation to a rotation matrix
 ///
 /// Finds the best-fit two-axis Euler angles (axis0 then axis1) that minimize the
-/// L2 distance to the target rotation matrix using Levenberg-Marquardt optimization.
+/// L2 distance to the target rotation matrix using Gauss-Newton optimization.
 ///
 /// @tparam T The scalar type.
 /// @param[in] m The target rotation matrix.
@@ -221,7 +220,7 @@ template <typename T>
 /// Fits a single-axis Euler rotation to a rotation matrix
 ///
 /// Finds the best-fit single-axis rotation angle that minimizes the L2 distance
-/// to the target rotation matrix using Levenberg-Marquardt optimization. This is
+/// to the target rotation matrix using Gauss-Newton optimization. This is
 /// NOT a direct conversion - if the input matrix cannot be exactly represented as
 /// a single-axis rotation, this function returns the closest approximation.
 ///
@@ -250,7 +249,7 @@ template <typename T>
     int axis0,
     int axis1,
     int axis2,
-    EulerConvention convention = EulerConvention::Intrinsic);
+    EulerConvention convention);
 
 /// Converts Euler angles to rotation matrix
 ///
@@ -266,21 +265,21 @@ template <typename T>
     int axis0,
     int axis1,
     int axis2,
-    EulerConvention convention = EulerConvention::Intrinsic);
+    EulerConvention convention);
 
 /// An optimized version of eulerToRotationMatrix(angles, 0, 1, 2, convention) or
 /// eulerToRotationMatrix(angles.reverse(), 2, 1, 0, convention).
 template <typename T>
 [[nodiscard]] Matrix3<T> eulerXYZToRotationMatrix(
     const Vector3<T>& angles,
-    EulerConvention convention = EulerConvention::Intrinsic);
+    EulerConvention convention);
 
 /// An optimized version of eulerToRotationMatrix(angles, 2, 1, 0, convention) or
 /// eulerToRotationMatrix(angles.reverse(), 0, 1, 2, convention).
 template <typename T>
 [[nodiscard]] Matrix3<T> eulerZYXToRotationMatrix(
     const Vector3<T>& angles,
-    EulerConvention convention = EulerConvention::Intrinsic);
+    EulerConvention convention);
 
 /// Converts a quaternion to Euler angles using the Extrinsic XYZ convention
 ///

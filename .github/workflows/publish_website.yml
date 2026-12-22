@@ -2,6 +2,8 @@ name: Publish Website
 
 on:
   push:
+    branches:
+      - main
     paths:
       - "momentum/website/**"
       - "momentum/Doxyfile"
@@ -11,7 +13,6 @@ on:
     paths:
       - "momentum/website/**"
       - "momentum/Doxyfile"
-      - "pymomentum/**"
       - ".github/workflows/publish_website.yml"
   workflow_dispatch:
 
@@ -31,7 +32,7 @@ jobs:
     steps:
     # 0) Check out the repository
     - name: Checkout
-      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 2
 
@@ -46,22 +47,27 @@ jobs:
         fi
 
     # 2) Build Docusaurus site with C++ docs (using Doxygen)
-    - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6
+    - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
       with:
-          node-version: 20
+          node-version: 22
 
     - name: Install Doxygen
       run: sudo apt-get install doxygen
 
+    - name: Install Website Dependencies
+      working-directory: momentum/website
+      timeout-minutes: 10
+      run: yarn install --frozen-lockfile
+
     - name: Build the Website
       working-directory: momentum/website
-      run: |
-        yarn install --frozen-lockfile
-        yarn run build
+      timeout-minutes: 15
+      run: yarn build
 
-    # 3) Build Python API docs (only when pymomentum source changed)
+    # 3) Build Python API docs for main-branch deploys when pymomentum changed.
+    # PR validation happens in CI Ubuntu after the PyMomentum tests build the extension.
     - name: Free up disk space before pixi
-      if: steps.check_pymomentum.outputs.changed == 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.check_pymomentum.outputs.changed == 'true'
       run: |
         sudo rm -rf /usr/share/dotnet || true
         sudo rm -rf /opt/ghc || true
@@ -75,26 +81,26 @@ jobs:
         df -h
 
     - name: Set up pixi
-      if: steps.check_pymomentum.outputs.changed == 'true'
-      uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.5
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.check_pymomentum.outputs.changed == 'true'
+      uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
       with:
         cache: false
         environments: default
 
     - name: Build Python API Documentation
-      if: steps.check_pymomentum.outputs.changed == 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.check_pymomentum.outputs.changed == 'true'
       run: |
         pixi run doc_py
 
     # 4) Copy Python API Documentation to Docusaurus (if built)
     - name: Copy Python API Documentation
-      if: steps.check_pymomentum.outputs.changed == 'true'
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.check_pymomentum.outputs.changed == 'true'
       run: |
         cp -R build/python_api_doc momentum/website/build/python_api_doc
 
     # 4.5) Preserve existing Python API docs from gh-pages (when not rebuilt)
     - name: Preserve existing Python API docs from gh-pages
-      if: steps.check_pymomentum.outputs.changed != 'true'
+      if: github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.check_pymomentum.outputs.changed != 'true'
       run: |
         git fetch origin gh-pages --depth=1 || true
         if git rev-parse --verify origin/gh-pages >/dev/null 2>&1; then
@@ -106,7 +112,7 @@ jobs:
 
     # 5) Upload the built website as an artifact
     - name: Upload Built Website
-      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
       with:
         name: built-website
         path: momentum/website/build
@@ -114,7 +120,7 @@ jobs:
     # 6) Deploy Docusaurus folder to GitHub Pages
     - name: Deploy to GiHub Pages
       if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      uses: JamesIves/github-pages-deploy-action@d92aa235d04922e8f08b40ce78cc5442fcfbfa2f # releases/v4
+      uses: JamesIves/github-pages-deploy-action@fa24774553152dd7873cd16ebd8d959b010c5445 # releases/v4
       with:
           token: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: gh-pages

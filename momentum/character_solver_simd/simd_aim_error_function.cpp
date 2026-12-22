@@ -12,10 +12,9 @@
 #include "momentum/character/skeleton_state.h"
 #include "momentum/character_solver_simd/simd_helpers.h"
 #include "momentum/common/checks.h"
+#include "momentum/common/parallel.h"
 #include "momentum/common/profile.h"
 #include "momentum/simd/simd.h"
-
-#include <dispenso/parallel_for.h>
 
 #include <numeric>
 #include <tuple>
@@ -56,7 +55,7 @@ void SimdAimConstraints::addConstraint(
     const Vector3f& localDir,
     const Vector3f& globalTarget,
     const float targetWeight) {
-  MT_CHECK(jointIndex < constraintCount.size());
+  MT_CHECK(jointIndex < static_cast<size_t>(numJoints));
 
   uint32_t index = 0;
   while (true) {
@@ -210,9 +209,9 @@ double SimdAimDistErrorFunction::getGradient(
 
   std::vector<std::tuple<double, VectorXd>> ets_error_grad;
 
-  auto dispensoOptions = dispenso::ParForOptions();
-  dispensoOptions.maxThreads = maxThreads_;
-  dispenso::parallel_for(
+  ParallelForOptions parallelOptions;
+  parallelOptions.maxThreads = maxThreads_;
+  parallelForWithState(
       ets_error_grad,
       [&]() -> std::tuple<double, VectorXd> {
         return {0.0, VectorXd::Zero(parameterTransform_.numAllModelParameters())};
@@ -288,7 +287,7 @@ double SimdAimDistErrorFunction::getGradient(
 
         error_local += drjit::sum(jointError);
       },
-      dispensoOptions);
+      parallelOptions);
 
   double error = 0.0;
   if (!ets_error_grad.empty()) {
@@ -324,9 +323,9 @@ double SimdAimDistErrorFunction::getJacobian(
 
   std::vector<double> jointErrors(constraints_->numJoints);
 
-  auto dispensoOptions = dispenso::ParForOptions();
-  dispensoOptions.maxThreads = maxThreads_;
-  dispenso::parallel_for(
+  ParallelForOptions parallelOptions;
+  parallelOptions.maxThreads = maxThreads_;
+  parallelFor(
       0,
       constraints_->numJoints,
       [&](const size_t jointId) {
@@ -449,9 +448,9 @@ double SimdAimDistErrorFunction::getJacobian(
 
         jointErrors[jointId] += drjit::sum(jointError);
       },
-      dispensoOptions);
+      parallelOptions);
 
-  usedRows = gsl::narrow_cast<int>(jacobian.rows());
+  usedRows = gsl::narrow_cast<int>(jacobianSize_);
 
   const double error =
       kAimWeight * weight_ * std::accumulate(jointErrors.begin(), jointErrors.end(), 0.0);
@@ -460,6 +459,7 @@ double SimdAimDistErrorFunction::getJacobian(
 
 size_t SimdAimDistErrorFunction::getJacobianSize() const {
   if (constraints_ == nullptr) {
+    jacobianSize_ = 0;
     return 0;
   }
 
@@ -471,6 +471,7 @@ size_t SimdAimDistErrorFunction::getJacobianSize() const {
     const auto numPackets = (count + kSimdPacketSize - 1) / kSimdPacketSize;
     num += numPackets * kSimdPacketSize * kConstraintDim;
   }
+  jacobianSize_ = num;
   return num;
 }
 

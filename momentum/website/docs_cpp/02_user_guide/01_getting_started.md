@@ -57,6 +57,16 @@ Complete the following steps only once:
 
 To view all available command lines, run `pixi task list`.
 
+### Single-Threaded Build
+
+By default, Momentum runs some of its loops in parallel with [Dispenso](https://github.com/facebookincubator/dispenso). Configuring CMake with `-DMOMENTUM_SINGLE_THREADED=ON` builds a version that runs all of that work on the calling thread, without Dispenso and without the atomic operations and locks the parallel code needs. This suits platforms such as mobile devices, where the application manages its own threads. In this configuration, Momentum objects must not be modified from several threads at once, and PyMomentum cannot be built.
+
+To build and test this configuration:
+
+```
+pixi run test_single_threaded
+```
+
 ### Hello World Example
 
 To run the `hello_world` example:
@@ -97,7 +107,7 @@ Momentum uses the `build/` directory for CMake builds, and `.pixi/` for the Pixi
 
 ### FBX Support
 
-Momentum uses OpenFBX to load Autodesk's FBX file format, which is enabled by default. To save files in FBX format, you must install the FBX SDK 2020.3.
+Momentum uses ufbx to load Autodesk's FBX file format, which is enabled by default. To save files in FBX format, you must install the FBX SDK 2020.3.
 
 #### Linux
 

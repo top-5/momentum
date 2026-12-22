@@ -18,19 +18,24 @@
 #include "momentum/character/skin_weights.h"
 #include "momentum/character/skinned_locator.h"
 #include "momentum/common/checks.h"
+#include "momentum/common/exception.h"
 #include "momentum/math/mesh.h"
 #include "momentum/math/mppca.h"
 #include "momentum/math/random.h"
 
+#include <Eigen/Geometry>
+
+#include <algorithm>
 #include <limits>
+#include <vector>
 
 namespace momentum {
 
 namespace {
 
 template <typename T>
-Eigen::MatrixX<T> randomMatrix(Eigen::Index nRows, Eigen::Index nCols) {
-  return normal<MatrixX<T>>(nRows, nCols, 0, 1);
+Eigen::MatrixX<T> randomMatrix(Random<>& rng, Eigen::Index nRows, Eigen::Index nCols) {
+  return rng.template normal<MatrixX<T>>(nRows, nCols, 0, 1);
 }
 
 [[nodiscard]] Skeleton createDefaultSkeleton(size_t numJoints) {
@@ -245,8 +250,10 @@ Character withTestBlendShapes(const Character& character) {
   MT_CHECK(character.mesh);
 
   const int nShapes = 5;
+  Random<> rng{12345};
   auto blendShapes = std::make_shared<BlendShape>(character.mesh->vertices, nShapes);
-  blendShapes->setShapeVectors(randomMatrix<float>(3 * character.mesh->vertices.size(), nShapes));
+  blendShapes->setShapeVectors(
+      randomMatrix<float>(rng, 3 * character.mesh->vertices.size(), nShapes));
   return character.withBlendShape(blendShapes, nShapes);
 }
 
@@ -254,10 +261,39 @@ Character withTestFaceExpressionBlendShapes(const Character& character) {
   MT_CHECK(character.mesh);
 
   const int nShapes = 5;
+  Random<> rng{67890};
   auto blendShapes = std::make_shared<BlendShapeBase>();
-  blendShapes->setShapeVectors(randomMatrix<float>(3 * character.mesh->vertices.size(), nShapes));
+  blendShapes->setShapeVectors(
+      randomMatrix<float>(rng, 3 * character.mesh->vertices.size(), nShapes));
 
   return character.withFaceExpressionBlendShape(blendShapes, nShapes);
+}
+
+Character withTestPhysicalProperties(const Character& character) {
+  MT_CHECK(character.skeleton.joints.size() >= 2);
+
+  Character result = character;
+
+  JointPhysicalProperties rootProperties;
+  rootProperties.jointName = result.skeleton.joints.at(0).name;
+  rootProperties.jointIndex = 0;
+  rootProperties.mass = 10.0f;
+  rootProperties.centerOfMassOffset = Eigen::Vector3f(1.0f, 2.0f, 3.0f);
+  rootProperties.inertia << 100.0f, 1.0f, 2.0f, 1.0f, 110.0f, 3.0f, 2.0f, 3.0f, 120.0f;
+  rootProperties.inertiaRotation =
+      Eigen::Quaternionf(Eigen::AngleAxisf(0.25f, Eigen::Vector3f::UnitZ()));
+  result.physicalProperties.push_back(rootProperties);
+
+  JointPhysicalProperties childProperties;
+  childProperties.jointName = result.skeleton.joints.at(1).name;
+  childProperties.jointIndex = 1;
+  childProperties.mass = 4.0f;
+  childProperties.centerOfMassOffset = Eigen::Vector3f(-2.0f, 0.5f, 1.0f);
+  childProperties.inertia << 25.0f, 0.5f, 0.0f, 0.5f, 30.0f, 0.25f, 0.0f, 0.25f, 35.0f;
+  childProperties.inertiaRotation = Eigen::Quaternionf::Identity();
+  result.physicalProperties.push_back(childProperties);
+
+  return result;
 }
 
 template <typename T>
@@ -270,15 +306,16 @@ std::shared_ptr<const MppcaT<T>> createDefaultPosePrior() {
   // Number of mixtures:
   const int p = 2;
 
-  Eigen::VectorX<T> pi = randomMatrix<T>(p, 1).array().abs();
+  Random<> rng{12345};
+  Eigen::VectorX<T> pi = randomMatrix<T>(rng, p, 1).array().abs();
   pi /= pi.sum();
-  Eigen::MatrixX<T> mu = randomMatrix<T>(p, d);
-  Eigen::VectorX<T> sigma2 = randomMatrix<T>(p, 1).array().square();
+  Eigen::MatrixX<T> mu = randomMatrix<T>(rng, p, d);
+  Eigen::VectorX<T> sigma2 = randomMatrix<T>(rng, p, 1).array().square();
 
   std::vector<Eigen::MatrixX<T>> W(p);
   const int q = 2;
   for (int i = 0; i < p; ++i) {
-    W[i] = randomMatrix<T>(d, q);
+    W[i] = randomMatrix<T>(rng, d, q);
   }
 
   auto result = std::make_shared<MppcaT<T>>();
@@ -289,5 +326,68 @@ std::shared_ptr<const MppcaT<T>> createDefaultPosePrior() {
 
 template std::shared_ptr<const MppcaT<float>> createDefaultPosePrior();
 template std::shared_ptr<const MppcaT<double>> createDefaultPosePrior();
+
+MatrixXf jointMotionOf(
+    const ParameterTransform& parameterTransform,
+    const MatrixXf& motion,
+    const VectorXf& offsets) {
+  MatrixXf result = parameterTransform.transform * motion;
+  if (offsets.size() > 0) {
+    MT_THROW_IF(
+        offsets.size() != result.rows(),
+        "The offsets have {} values, but the parameter transform has {} joint parameters",
+        offsets.size(),
+        result.rows());
+    result.colwise() += offsets;
+  }
+  return result;
+}
+
+void removeScaleMotion(const ParameterTransform& parameterTransform, MatrixXf& motion) {
+  const auto& transform = parameterTransform.transform;
+  for (Eigen::Index jointParameter = SC; jointParameter < transform.rows();
+       jointParameter += kParametersPerJoint) {
+    for (SparseRowMatrixf::InnerIterator it(transform, jointParameter); it; ++it) {
+      motion.row(it.col()).setZero();
+    }
+  }
+}
+
+JointTransformDifference maxGlobalJointTransformDifference(
+    const Skeleton& expected,
+    const MatrixXf& expectedJointMotion,
+    const Skeleton& actual,
+    const MatrixXf& actualJointMotion) {
+  MT_THROW_IF(
+      expectedJointMotion.cols() != actualJointMotion.cols(),
+      "The motions have {} and {} frames",
+      expectedJointMotion.cols(),
+      actualJointMotion.cols());
+  std::vector<size_t> actualJoints;
+  actualJoints.reserve(expected.joints.size());
+  for (const auto& joint : expected.joints) {
+    const size_t actualJoint = actual.getJointIdByName(joint.name);
+    MT_THROW_IF(actualJoint == kInvalidIndex, "No joint named '{}'", joint.name);
+    actualJoints.push_back(actualJoint);
+  }
+
+  JointTransformDifference result;
+  for (Eigen::Index frame = 0; frame < expectedJointMotion.cols(); ++frame) {
+    const SkeletonState expectedState(
+        JointParameters(expectedJointMotion.col(frame)), expected, /*computeDeriv=*/false);
+    const SkeletonState actualState(
+        JointParameters(actualJointMotion.col(frame)), actual, /*computeDeriv=*/false);
+    for (size_t joint = 0; joint < expected.joints.size(); ++joint) {
+      const auto& expectedTransform = expectedState.jointState.at(joint).transform;
+      const auto& actualTransform = actualState.jointState.at(actualJoints[joint]).transform;
+      result.translation = std::max(
+          result.translation, (actualTransform.translation - expectedTransform.translation).norm());
+      result.rotation = std::max(
+          result.rotation,
+          (actualTransform.toRotationMatrix() - expectedTransform.toRotationMatrix()).norm());
+    }
+  }
+  return result;
+}
 
 } // namespace momentum
