@@ -18,9 +18,11 @@
 #include "momentum/common/filesystem.h"
 #include "momentum/common/log.h"
 #include "momentum/io/common/json_utils.h"
+#include "momentum/io/common/name_utils.h"
 #include "momentum/io/gltf/gltf_io.h"
 #include "momentum/io/gltf/utils/accessor_utils.h"
 #include "momentum/io/gltf/utils/coordinate_utils.h"
+#include "momentum/io/gltf/utils/momentum_extension.h"
 #include "momentum/io/skeleton/locator_io.h"
 #include "momentum/io/skeleton/parameter_transform_io.h"
 #include "momentum/io/skeleton/parameters_io.h"
@@ -31,19 +33,15 @@
 
 #include <fx/gltf.h>
 
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <unordered_map>
 #include <variant>
 
 namespace {
 
 using namespace momentum;
-
-nlohmann::json& addMomentumExtension(nlohmann::json& extensionsAndExtras) {
-  if (extensionsAndExtras.count("extensions") == 0 ||
-      extensionsAndExtras["extensions"].count("FB_momentum") == 0) {
-    extensionsAndExtras["extensions"]["FB_momentum"] = nlohmann::json::object();
-  }
-  return extensionsAndExtras["extensions"]["FB_momentum"];
-}
 
 void initDefaultScene(fx::gltf::Document& model) {
   model.scene = 0;
@@ -53,6 +51,15 @@ void initDefaultScene(fx::gltf::Document& model) {
 [[nodiscard]] fx::gltf::Scene& getDefaultScene(fx::gltf::Document& model) {
   MT_CHECK(model.scenes.size() == 1, "{}", model.scenes.size());
   return model.scenes.at(0);
+}
+
+// Remove the channels of `animation` that animate one of `nodes`, so that the motion a character
+// gets next replaces the channels of its earlier motion.
+void removeChannelsOfNodes(fx::gltf::Animation& animation, std::span<const size_t> nodes) {
+  std::erase_if(animation.channels, [&](const fx::gltf::Animation::Channel& channel) {
+    return channel.target.node >= 0 &&
+        std::ranges::find(nodes, static_cast<size_t>(channel.target.node)) != nodes.end();
+  });
 }
 
 fx::gltf::Animation& addMomentumAnimationToModel(
@@ -210,6 +217,7 @@ void addMorphWeightsToModel(
     const float fps,
     const MatrixXf& modelParams,
     const size_t meshIndex,
+    const GltfAnimationInterpolation interpolation,
     const std::string& motionName = "default") {
   const size_t numFrames = modelParams.cols();
   if (numFrames == 0) {
@@ -253,6 +261,16 @@ void addMorphWeightsToModel(
     timestamps[iFrame] = static_cast<float>(iFrame) / fps;
   }
   if (!useChannel) {
+    // A motion without blend-shape weights still replaces the weights of the earlier motion, unless
+    // that leaves the animation without channels, which glTF does not allow.
+    const auto animation =
+        std::ranges::find(model.animations, motionName, &fx::gltf::Animation::name);
+    if (animation != model.animations.end() &&
+        std::ranges::any_of(animation->channels, [&](const fx::gltf::Animation::Channel& channel) {
+          return channel.target.node != static_cast<int32_t>(meshIndex);
+        })) {
+      removeChannelsOfNodes(*animation, std::span<const size_t>(&meshIndex, 1));
+    }
     return;
   }
 
@@ -264,13 +282,15 @@ void addMorphWeightsToModel(
     model.accessors[timestampIdx].max.emplace_back(timestamps.back());
   }
 
+  removeChannelsOfNodes(animation, std::span<const size_t>(&meshIndex, 1));
   animation.channels.emplace_back();
   auto& channel = animation.channels.back();
   channel.sampler = createSampler<const float>(
       model,
       animation,
       std::span<const float>(weights.data(), numWeights * numFrames),
-      timestampIdx);
+      timestampIdx,
+      interpolation);
   channel.target.node = static_cast<int32_t>(meshIndex);
   channel.target.path = "weights";
 }
@@ -315,72 +335,39 @@ void addActorAnimationToModel(
     return;
   }
 
-  // create arrays for data
-  const float kLowConfidence = 1e-3;
-  std::map<std::string, size_t> markerNameToIndex;
-  std::vector<std::string> markerNames;
-  std::vector<std::vector<float>> timestamps;
-  std::vector<std::vector<Vector3f>> markerPositions;
-  std::vector<std::vector<Vector3f>> markerConf;
-  for (size_t i = 0; i < markerSequence.size(); i++) {
-    const float timestamp = static_cast<float>(i) / fps;
-    for (const auto& marker : markerSequence[i]) {
-      if (marker.occluded || marker.confidence < kLowConfidence) {
-        continue;
-      }
-
-      // create new array if marker is unknown
-      if (markerNameToIndex.count(marker.name) == 0) {
-        const auto index = timestamps.size();
-        timestamps.emplace_back();
-        markerPositions.emplace_back();
-        markerConf.emplace_back();
-        markerNameToIndex[marker.name] = index;
-        markerNames.emplace_back(marker.name);
-      }
-
-      // get index
-      const auto& index = markerNameToIndex.at(marker.name);
-      MT_THROW_IF(
-          index >= timestamps.size() || index >= markerPositions.size() ||
-              index >= markerConf.size(),
-          "Marker index {} exceeds container size",
-          index);
-      timestamps[index].push_back(timestamp);
-      markerPositions[index].push_back(fromMomentumVec3f(marker.pos.cast<float>()));
-      markerConf[index].push_back(Vector3f::Ones() * marker.confidence);
-    }
-  }
+  // Observations with a lower confidence are left out.
+  constexpr float kLowConfidence = 1e-3;
+  const std::vector<MarkerTrack> tracks = groupMarkerTracks(markerSequence, kLowConfidence);
 
   // add data to gltf document
   auto& scene = getDefaultScene(model);
   auto& animation = addMomentumAnimationToModel(model, animName);
 
-  MT_CHECK(
-      (markerNames.size() == timestamps.size()) && (markerNames.size() == markerPositions.size()) &&
-      (markerNames.size() == markerNameToIndex.size()) &&
-      (markerNames.size() == markerConf.size()));
+  for (const MarkerTrack& track : tracks) {
+    std::vector<float> timestamps;
+    std::vector<Vector3f> positions;
+    std::vector<Vector3f> scales;
+    timestamps.reserve(track.frames.size());
+    positions.reserve(track.frames.size());
+    scales.reserve(track.frames.size());
+    for (size_t k = 0; k < track.frames.size(); ++k) {
+      timestamps.push_back(static_cast<float>(track.frames[k]) / fps);
+      positions.push_back(fromMomentumVec3f(track.positions[k].cast<float>()));
+      scales.emplace_back(Vector3f::Ones() * track.confidences[k]);
+    }
 
-  for (size_t j = 0; j < markerConf.size(); j++) {
     // create marker
     const auto nodeIndex = static_cast<int32_t>(model.nodes.size());
     model.nodes.emplace_back();
     auto& node = model.nodes.back();
     scene.nodes.push_back(nodeIndex);
-    node.name = markerNames[j];
+    node.name = track.name;
     node.translation = {0.0f, 0.0f, 0.0f};
     node.scale = {1.0f, 1.0f, 1.0f};
-    node.extensionsAndExtras["extensions"]["FB_momentum"]["type"] = "marker";
+    addMomentumExtension(node.extensionsAndExtras)["type"] = "marker";
     // for convenience, save confidence as a flat float array so we don't need to parse animation
     // channels
-    {
-      std::vector<float> confValues;
-      confValues.reserve(markerConf[j].size());
-      for (const auto& v : markerConf[j]) {
-        confValues.push_back(v[0]);
-      }
-      node.extensionsAndExtras["extensions"]["FB_momentum"]["confidence"] = confValues;
-    }
+    addMomentumExtension(node.extensionsAndExtras)["confidence"] = track.confidences;
     switch (markerMesh) {
       case GltfBuilder::MarkerMesh::UnitCube: {
         auto newMeshIdx = addMeshToModel(model, kUnitCubeRed, true);
@@ -394,26 +381,25 @@ void addActorAnimationToModel(
     }
 
     // create animation channel
-    const auto timestampIdx = createAccessorBuffer<const float>(model, timestamps[j]);
-    if (!timestamps[j].empty() && !model.accessors.empty() &&
-        timestampIdx < model.accessors.size()) {
-      model.accessors[timestampIdx].min.emplace_back(timestamps[j].front());
-      model.accessors[timestampIdx].max.emplace_back(timestamps[j].back());
+    const auto timestampIdx = createAccessorBuffer<const float>(model, timestamps);
+    if (!timestamps.empty() && !model.accessors.empty() && timestampIdx < model.accessors.size()) {
+      model.accessors[timestampIdx].min.emplace_back(timestamps.front());
+      model.accessors[timestampIdx].max.emplace_back(timestamps.back());
     }
 
     // translation
     animation.channels.emplace_back();
     auto& tchannel = animation.channels.back();
-    tchannel.sampler =
-        // NOLINTNEXTLINE(facebook-hte-ParameterUncheckedArrayBounds)
-        createSampler<const Vector3f>(model, animation, markerPositions[j], timestampIdx);
+    tchannel.sampler = createSampler<const Vector3f>(
+        model, animation, positions, timestampIdx, GltfAnimationInterpolation::Step);
     tchannel.target.node = nodeIndex;
     tchannel.target.path = "translation";
 
     // scale -- for visualization purpose only
     animation.channels.emplace_back();
     auto& schannel = animation.channels.back();
-    schannel.sampler = createSampler<const Vector3f>(model, animation, markerConf[j], timestampIdx);
+    schannel.sampler = createSampler<const Vector3f>(
+        model, animation, scales, timestampIdx, GltfAnimationInterpolation::Step);
     schannel.target.node = nodeIndex;
     schannel.target.path = "scale";
   }
@@ -516,6 +502,7 @@ void addSkeletonStatesToModel(
     const float fps,
     std::span<const SkeletonState> skeletonStates,
     std::span<const size_t> jointToNodeMap,
+    const GltfAnimationInterpolation interpolation,
     const std::string& motionName = "default") {
   const auto numFrames = skeletonStates.size();
   if (numFrames == 0) {
@@ -548,6 +535,13 @@ void addSkeletonStatesToModel(
 
       auto localR = skeletonStates[i].jointState[j].localRotation().cast<float>();
       rotation[j][i] = {localR.x(), localR.y(), localR.z(), localR.w()};
+      // q and -q are the same rotation, but readers that interpolate the components
+      // (rather than slerp) would pass through the wrong rotation between keys with
+      // opposite signs, so keep consecutive keys in the same hemisphere.
+      if (interpolation == GltfAnimationInterpolation::Linear && i > 0 &&
+          rotation[j][i].dot(rotation[j][i - 1]) < 0.0f) {
+        rotation[j][i] = -rotation[j][i];
+      }
       if (!(localR.toRotationMatrix() - character.skeleton.joints[j].preRotation.toRotationMatrix())
                .isZero(1e-5f)) {
         useChannel[j][1] = true;
@@ -573,6 +567,7 @@ void addSkeletonStatesToModel(
 
   // add data to gltf document
   auto& animation = addMomentumAnimationToModel(model, motionName);
+  removeChannelsOfNodes(animation, jointToNodeMap);
   const auto timestampIdx = createAccessorBuffer<const float>(model, timestamps);
   if (!timestamps.empty() && !model.accessors.empty() && timestampIdx < model.accessors.size()) {
     model.accessors[timestampIdx].min.emplace_back(timestamps.front());
@@ -584,8 +579,8 @@ void addSkeletonStatesToModel(
     if (useChannel[j][0]) {
       animation.channels.emplace_back();
       auto& tchannel = animation.channels.back();
-      tchannel.sampler =
-          createSampler<const Vector3f>(model, animation, translation[j], timestampIdx);
+      tchannel.sampler = createSampler<const Vector3f>(
+          model, animation, translation[j], timestampIdx, interpolation);
       tchannel.target.node = static_cast<int32_t>(jointToNodeMap[j]);
       tchannel.target.path = "translation";
     }
@@ -593,7 +588,8 @@ void addSkeletonStatesToModel(
     if (useChannel[j][1]) {
       animation.channels.emplace_back();
       auto& rchannel = animation.channels.back();
-      rchannel.sampler = createSampler<const Vector4f>(model, animation, rotation[j], timestampIdx);
+      rchannel.sampler =
+          createSampler<const Vector4f>(model, animation, rotation[j], timestampIdx, interpolation);
       rchannel.target.node = static_cast<int32_t>(jointToNodeMap[j]);
       rchannel.target.path = "rotation";
     }
@@ -601,7 +597,8 @@ void addSkeletonStatesToModel(
     if (useChannel[j][2]) {
       animation.channels.emplace_back();
       auto& schannel = animation.channels.back();
-      schannel.sampler = createSampler<const Vector3f>(model, animation, scale[j], timestampIdx);
+      schannel.sampler =
+          createSampler<const Vector3f>(model, animation, scale[j], timestampIdx, interpolation);
       schannel.target.node = static_cast<int32_t>(jointToNodeMap[j]);
       schannel.target.path = "scale";
     }
@@ -616,6 +613,7 @@ void addMotionToModel(
     const IdentityParameters& inputIdentity,
     const std::vector<size_t>& jointToNodeMap,
     const size_t meshIndex,
+    const GltfAnimationInterpolation interpolation,
     const bool addExtension = true,
     const std::string& motionName = "default") {
   // disentangle input values for storage
@@ -634,7 +632,8 @@ void addMotionToModel(
   bool fullAnimation = false;
   if (addExtension) {
     auto& def = addMomentumExtension(model.extensionsAndExtras);
-    // store motion array and offsets as metadata
+    // store motion array and offsets as metadata, replacing those of an earlier call
+    def["motion"] = nlohmann::json::object();
     def["motion"]["nframes"] = numFrames;
     if (!parameterNames.empty() && motion.size() > 0) {
       def["motion"]["parameterNames"] = parameterNames;
@@ -663,7 +662,7 @@ void addMotionToModel(
         character.parameterTransform.numBlendShapeParameters(),
         meshIndex);
 
-    addMorphWeightsToModel(model, character, fps, motion, meshIndex, motionName);
+    addMorphWeightsToModel(model, character, fps, motion, meshIndex, interpolation, motionName);
   }
 
   // check for valid character and motion before adding joint animation
@@ -686,7 +685,8 @@ void addMotionToModel(
   }
 
   // add skeleton states to model
-  addSkeletonStatesToModel(model, character, fps, skeletonStates, jointToNodeMap, motionName);
+  addSkeletonStatesToModel(
+      model, character, fps, skeletonStates, jointToNodeMap, interpolation, motionName);
 }
 
 size_t appendNode(fx::gltf::Document& document, const std::string& name) {
@@ -704,6 +704,16 @@ std::vector<size_t> addSkeletonToModel(
     size_t modelRootNodeIndex = kInvalidIndex) {
   // add all joints to node list
   std::vector<size_t> jointToNodeMap;
+  std::unordered_map<size_t, const JointPhysicalProperties*> physicalPropertiesByJoint;
+  if (updateExtension) {
+    const std::vector<size_t> jointIndices =
+        resolvePhysicalPropertiesJointIndices(character.physicalProperties, character.skeleton);
+    physicalPropertiesByJoint.reserve(jointIndices.size());
+    for (size_t entry = 0; entry < jointIndices.size(); ++entry) {
+      physicalPropertiesByJoint.emplace(
+          jointIndices[entry], &character.physicalProperties.at(entry));
+    }
+  }
 
   for (size_t i = 0; i < character.skeleton.joints.size(); i++) {
     const auto& joint = character.skeleton.joints[i];
@@ -711,7 +721,7 @@ std::vector<size_t> addSkeletonToModel(
     // create new node
     const auto nodeIndex = appendNode(model, joint.name);
     auto& node = model.nodes[nodeIndex];
-    if (i == 0) {
+    if (joint.parent == kInvalidIndex) {
       if (modelRootNodeIndex != kInvalidIndex && modelRootNodeIndex < model.nodes.size()) {
         model.nodes[modelRootNodeIndex].children.push_back(static_cast<int32_t>(nodeIndex));
       } else {
@@ -728,6 +738,10 @@ std::vector<size_t> addSkeletonToModel(
     if (updateExtension) {
       auto& extension = addMomentumExtension(node.extensionsAndExtras);
       extension["type"] = std::string("skeleton_joint");
+      const auto propertiesIt = physicalPropertiesByJoint.find(i);
+      if (propertiesIt != physicalPropertiesByJoint.end()) {
+        jointPhysicalPropertiesToJson(*propertiesIt->second, extension["physicalProperties"]);
+      }
     }
 
     // add node as child to parent joint
@@ -743,11 +757,12 @@ std::vector<size_t> addSkeletonToModel(
   return jointToNodeMap;
 }
 
+// Collision geometry exists only in the momentum extension, so it is written only with the
+// extension.
 void addCollisionsToModel(
     fx::gltf::Document& model,
     const Character& character,
-    const std::vector<size_t>& jointToNodeMap,
-    bool addExtensions) {
+    const std::vector<size_t>& jointToNodeMap) {
   // add all collision objects to node list
   if (character.collision) {
     for (size_t i = 0; i < character.collision->size(); i++) {
@@ -764,7 +779,7 @@ void addCollisionsToModel(
       model.nodes.at(jointToNodeMap.at(col.parent))
           .children.push_back(static_cast<int32_t>(nodeIndex));
 
-      // add values for the tapered capsule
+      // add values for the collision primitive
       node.name = character.skeleton.joints.at(col.parent).name + "_col";
 
       node.rotation = fromMomentumQuaternionf(col.transformation.rotation);
@@ -772,11 +787,21 @@ void addCollisionsToModel(
       node.translation = {translation[0], translation[1], translation[2]};
 
       // add extra properties
-      if (addExtensions) {
-        auto& extension = addMomentumExtension(node.extensionsAndExtras);
+      auto& extension = addMomentumExtension(node.extensionsAndExtras);
+      if (col.type == CollisionPrimitiveType::TaperedCapsule) {
         extension["type"] = "collision_capsule";
         extension["length"] = col.length;
         extension["radius"] = col.radius;
+      } else if (col.type == CollisionPrimitiveType::Ellipsoid) {
+        extension["type"] = "collision_ellipsoid";
+        extension["radii"] = col.ellipsoidRadii;
+      } else if (col.type == CollisionPrimitiveType::Box) {
+        extension["type"] = "collision_box";
+        extension["halfExtents"] = col.boxHalfExtents;
+      } else {
+        MT_THROW(
+            "Unsupported collision primitive type {} while writing glTF collision geometry",
+            static_cast<int>(col.type));
       }
     }
   }
@@ -838,11 +863,16 @@ void saveDocument(
     const GltfFileFormat fileFormat) {
   // save model
   auto deducedFileFormat = fileFormat;
-  if (fileFormat == GltfFileFormat::Auto && filename.extension() == filesystem::path(".gltf")) {
+  std::string extension = filename.extension().string();
+  std::ranges::transform(extension, extension.begin(), [](unsigned char c) {
+    return static_cast<char>(std::tolower(c));
+  });
+  if (fileFormat == GltfFileFormat::Auto && extension == ".gltf") {
     deducedFileFormat = GltfFileFormat::Ascii;
   }
 
   try {
+    ensureDocumentHasBuffer(model);
     // Check if the parent directory of the file exists. If the parent directory does not exist
     // and is not an empty string (which means the file is in the current working directory),
     // create it. This is necessary because fx::gltf::Save throws an exception if the directory
@@ -897,12 +927,56 @@ struct GltfBuilder::Impl {
 
   Impl();
   fx::gltf::Document document;
-  std::unordered_map<std::string, CharacterData> characterData;
+
+  ExportedNameRegistry<CharacterData> characterData;
   MarkerMesh markerMesh = MarkerMesh::None;
+  GltfAnimationInterpolation animationInterpolation = GltfAnimationInterpolation::Step;
+
+  // The character an addMotion/addSkeletonStates call animates, whose skeleton must match
+  // `character`; when no name was requested and nothing was added under character.name, the
+  // character that `addCharacter` adds and names.
+  template <typename AddCharacter>
+  CharacterData& characterForMotion(
+      const Character& character,
+      const std::string& characterName,
+      AddCharacter&& addCharacter) {
+    CharacterData* data = characterData.resolve(characterName, character.name);
+    if (data == nullptr) {
+      return *characterData.find(addCharacter());
+    }
+    checkMotionTargetJointCount(
+        character.name, character.skeleton.joints.size(), data->nodeMap.size());
+    return *data;
+  }
+
+  // Record the animation named `animationName`, which an add call has just written to, as a motion
+  // of the character, once, and only if it animates one of the character's nodes. An animation
+  // that no longer animates the character, because the call removed its channels, is no longer a
+  // motion of the character.
+  void recordAnimation(CharacterData& data, const std::string& animationName) {
+    const auto animation =
+        std::ranges::find(document.animations, animationName, &fx::gltf::Animation::name);
+    if (animation == document.animations.end()) {
+      return;
+    }
+    const auto index = static_cast<size_t>(animation - document.animations.begin());
+    const bool animatesCharacter =
+        std::ranges::any_of(animation->channels, [&](const fx::gltf::Animation::Channel& channel) {
+          const auto node = static_cast<size_t>(channel.target.node);
+          return channel.target.node >= 0 &&
+              (node == data.meshIndex ||
+               std::ranges::find(data.nodeMap, node) != data.nodeMap.end());
+        });
+    if (!animatesCharacter) {
+      std::erase(data.animationIndices, index);
+    } else if (std::ranges::find(data.animationIndices, index) == data.animationIndices.end()) {
+      data.animationIndices.push_back(index);
+    }
+  }
 };
 
 GltfBuilder::Impl::Impl() : document(fx::gltf::Document()) {
-  document.extensionsUsed.emplace_back("FB_momentum");
+  document.extensionsUsed.emplace_back(kMomentumExtensionName);
 }
 
 GltfBuilder::GltfBuilder() {
@@ -916,20 +990,18 @@ GltfBuilder::GltfBuilder(GltfBuilder&&) noexcept = default;
 
 GltfBuilder& GltfBuilder::operator=(GltfBuilder&&) noexcept = default;
 
-void GltfBuilder::addCharacter(
+std::string GltfBuilder::addCharacter(
     const Character& character,
     const Vector3f& positionOffset /*= Vector3f::Zero()*/,
     const Quaternionf& rotationOffset /*= Quaternionf::Identity()*/,
     const FileSaveOptions& options) {
-  if (impl_->characterData.find(character.name) != impl_->characterData.end()) {
-    // Character already exist. Doesn't allow character with the same name to be saved.
-    // #TODO: proper warning
-    return;
-  }
+  // Insert into the registry only after the character is built, so a failure leaves it unchanged.
+  std::string characterName = impl_->characterData.makeExportedName(character.name);
+  Impl::CharacterData characterData;
   auto& scene = getDefaultScene(impl_->document);
 
   // Add character root node
-  const auto rootNodeIdx = appendNode(impl_->document, character.name);
+  const auto rootNodeIdx = appendNode(impl_->document, characterName);
   MT_CHECK(
       rootNodeIdx >= 0 && rootNodeIdx < impl_->document.nodes.size(),
       "{}: {}",
@@ -940,14 +1012,13 @@ void GltfBuilder::addCharacter(
   node.translation = {translation[0], translation[1], translation[2]};
   node.rotation = fromMomentumQuaternionf(rotationOffset);
   scene.nodes.push_back(static_cast<uint32_t>(rootNodeIdx));
-  auto& characterData = impl_->characterData[character.name];
   characterData.rootIndex = rootNodeIdx;
 
   // fill with data
   characterData.nodeMap =
       addSkeletonToModel(impl_->document, character, options.extensions, rootNodeIdx);
-  if (options.collisions) {
-    addCollisionsToModel(impl_->document, character, characterData.nodeMap, options.extensions);
+  if (options.collisions && options.extensions) {
+    addCollisionsToModel(impl_->document, character, characterData.nodeMap);
   }
   if (options.locators) {
     addLocatorsToModel(impl_->document, character, characterData.nodeMap, options.extensions);
@@ -966,16 +1037,22 @@ void GltfBuilder::addCharacter(
     }
   }
   if (options.extensions) {
-    auto& def = addMomentumExtension(impl_->document.extensionsAndExtras);
-    parameterTransformToJson(character, def["transform"]);
-    parameterLimitsToJson(character, def["parameterLimits"]);
-    parameterSetsToJson(character, def["parameterSet"]);
-    poseConstraintsToJson(character, def["poseConstraints"]);
-    // add metadata if it exists
-    if (!character.metadata.empty()) {
-      def["metadata"] = character.metadata;
+    nlohmann::json rig;
+    rigToJson(character, rig);
+    if (!isEmptyMetadata(character.metadata)) {
+      rig["metadata"] = character.metadata;
     }
+    // The document holds a single rig, so each character's rig is also stored on its root node.
+    // The rig of each added character replaces the document-level rig; metadata is optional, so
+    // an earlier character's metadata must not remain.
+    auto& documentExtension = addMomentumExtension(impl_->document.extensionsAndExtras);
+    documentExtension.erase("metadata");
+    documentExtension.update(rig);
+    addMomentumExtension(impl_->document.nodes[rootNodeIdx].extensionsAndExtras).update(rig);
   }
+
+  impl_->characterData.insert(characterName, character.name, std::move(characterData));
+  return characterName;
 }
 
 void GltfBuilder::addMesh(const Mesh& mesh, const std::string& name, bool addColor) {
@@ -1002,17 +1079,21 @@ size_t GltfBuilder::getNumCharacters() {
 }
 
 size_t GltfBuilder::getCharacterRootIndex(const std::string& name) {
-  if (impl_->characterData.count(name) == 0) {
-    return kInvalidIndex;
-  }
-  return impl_->characterData[name].rootIndex;
+  const auto* characterData = impl_->characterData.find(name);
+  return characterData != nullptr ? characterData->rootIndex : kInvalidIndex;
 }
 
 size_t GltfBuilder::getNumJoints(const std::string& name) {
-  if (impl_->characterData.count(name) == 0) {
-    return kInvalidIndex;
-  }
-  return impl_->characterData[name].nodeMap.size();
+  const auto* characterData = impl_->characterData.find(name);
+  return characterData != nullptr ? characterData->nodeMap.size() : kInvalidIndex;
+}
+
+void GltfBuilder::setAnimationInterpolation(GltfAnimationInterpolation interpolation) {
+  impl_->animationInterpolation = interpolation;
+}
+
+GltfAnimationInterpolation GltfBuilder::getAnimationInterpolation() const {
+  return impl_->animationInterpolation;
 }
 
 void GltfBuilder::setFps(float fps) {
@@ -1036,15 +1117,19 @@ void GltfBuilder::addMotion(
     const IdentityParameters& offsets /*= {}*/,
     const bool addExtensions /*= true*/,
     const std::string& customName /*= "default"*/,
-    std::span<const int64_t> timestamps /*= {}*/) {
+    std::span<const int64_t> timestamps /*= {}*/,
+    const std::string& characterName /*= ""*/) {
+  const auto& motionMatrix = std::get<1>(motion);
+  MT_THROW_IF(
+      !timestamps.empty() && timestamps.size() != motionMatrix.cols(),
+      "Timestamps size {} does not match motion size {}",
+      timestamps.size(),
+      motionMatrix.cols());
   setFps(fps);
-  if (impl_->characterData.find(character.name) == impl_->characterData.end()) {
-    // #TODO: Warn about this addition
-    addCharacter(character);
-  }
-
-  const auto& jointToNodeMap = impl_->characterData[character.name].nodeMap;
-  const size_t meshIndex = impl_->characterData[character.name].meshIndex;
+  auto& characterData =
+      impl_->characterForMotion(character, characterName, [&] { return addCharacter(character); });
+  const auto& jointToNodeMap = characterData.nodeMap;
+  const size_t meshIndex = characterData.meshIndex;
   // add motion
   addMotionToModel(
       impl_->document,
@@ -1054,30 +1139,31 @@ void GltfBuilder::addMotion(
       offsets,
       jointToNodeMap,
       meshIndex,
+      impl_->animationInterpolation,
       addExtensions,
       customName);
-
-  auto animIter = std::find_if(
-      impl_->document.animations.begin(),
-      impl_->document.animations.end(),
-      [&customName](const fx::gltf::Animation& anim) { return anim.name == customName; });
-  if (animIter != impl_->document.animations.end()) {
-    const auto animIdx = static_cast<size_t>(animIter - impl_->document.animations.begin());
-    impl_->characterData[character.name].animationIndices.push_back(animIdx);
-  }
+  impl_->recordAnimation(characterData, customName);
 
   // Add timestamps to the FB_momentum extension
   if (!timestamps.empty()) {
-    const auto& motionMatrix = std::get<1>(motion);
-    MT_THROW_IF(
-        timestamps.size() != motionMatrix.cols(),
-        "Timestamps size {} does not match motion size {}",
-        timestamps.size(),
-        motionMatrix.cols());
     auto& def = addMomentumExtension(impl_->document.extensionsAndExtras);
     // Store timestamps as a JSON array in the motion section
     // The field definition follows the format of addMotionToModel above
     def["motion"]["timestamps"] = std::vector<int64_t>(timestamps.begin(), timestamps.end());
+  }
+
+  // The document holds a single motion, so each character's motion is also stored on its root node.
+  // A motion without identity keeps the identity stored earlier for the same character.
+  if (addExtensions && motionMatrix.cols() > 0) {
+    auto& documentMotion = addMomentumExtension(impl_->document.extensionsAndExtras)["motion"];
+    auto& nodeMotion = addMomentumExtension(
+        impl_->document.nodes[characterData.rootIndex].extensionsAndExtras)["motion"];
+    if (!documentMotion.contains("offsets") && nodeMotion.is_object() &&
+        nodeMotion.contains("offsets")) {
+      documentMotion["jointNames"] = nodeMotion["jointNames"];
+      documentMotion["offsets"] = nodeMotion["offsets"];
+    }
+    nodeMotion = documentMotion;
   }
 }
 
@@ -1095,10 +1181,11 @@ float GltfBuilder::getFps() {
 }
 
 std::vector<size_t> GltfBuilder::getCharacterMotions(const std::string& characterName) {
-  if (impl_->characterData.count(characterName) == 0) {
+  const auto* characterData = impl_->characterData.find(characterName);
+  if (characterData == nullptr) {
     return {};
   }
-  return impl_->characterData[characterName].animationIndices;
+  return characterData->animationIndices;
 }
 
 void GltfBuilder::addMarkerSequence(
@@ -1146,27 +1233,22 @@ void GltfBuilder::addSkeletonStates(
     const Character& character,
     const float fps,
     std::span<const SkeletonState> skeletonStates,
-    const std::string& customName) {
+    const std::string& customName,
+    const std::string& characterName) {
   setFps(fps);
-  if (impl_->characterData.find(character.name) == impl_->characterData.end()) {
-    // #TODO: Warn about this addition
-    addCharacter(character);
-  }
-
-  const auto& jointToNodeMap = impl_->characterData[character.name].nodeMap;
+  auto& characterData =
+      impl_->characterForMotion(character, characterName, [&] { return addCharacter(character); });
 
   // add motion from skeleton states
   addSkeletonStatesToModel(
-      impl_->document, character, fps, skeletonStates, jointToNodeMap, customName);
-
-  auto animIter = std::find_if(
-      impl_->document.animations.begin(),
-      impl_->document.animations.end(),
-      [&customName](const fx::gltf::Animation& anim) { return anim.name == customName; });
-  if (animIter != impl_->document.animations.end()) {
-    const auto animIdx = static_cast<size_t>(animIter - impl_->document.animations.begin());
-    impl_->characterData[character.name].animationIndices.push_back(animIdx);
-  }
+      impl_->document,
+      character,
+      fps,
+      skeletonStates,
+      characterData.nodeMap,
+      impl_->animationInterpolation,
+      customName);
+  impl_->recordAnimation(characterData, customName);
 }
 
 } // namespace momentum

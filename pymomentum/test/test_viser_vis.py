@@ -5,12 +5,14 @@
 
 # pyre-strict
 
+import math
 import unittest
 from typing import Any
 
 import numpy as np
 import pymomentum.geometry as geo  # @manual=:geometry
 import pymomentum.geometry_test_utils as test_utils  # @manual=:geometry_test_utils
+from pymomentum.quaternion_np import to_rotation_matrix_assume_normalized
 
 try:
     import viser
@@ -28,23 +30,29 @@ except ImportError:
 # still letting BUCK exercise the suite normally (viser is a hard dep there).
 if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suite
     from pymomentum.viser_vis import (
+        _CollisionBoxHandles,
+        _CollisionCapsuleHandles,
+        _CollisionEllipsoidHandles,
         _max_nonzero_skin_influences,
         _normalize_param_limit,
         _normalize_skin_weights,
         _xyzw_to_wxyz,
         add_character,
         add_character_param_sliders,
+        add_collision_geometry,
         add_joints,
         add_log_panel,
         add_mesh,
         add_skinned_mesh,
-        add_wireframe_toggle,
         CharacterHandles,
         remove_character,
         update_character,
+        update_collision_geometry,
         update_joints,
+        update_joints_transforms,
         update_mesh,
         update_skinned_mesh,
+        update_skinned_mesh_transforms,
     )
 
     class TestViserVis(unittest.TestCase):
@@ -73,14 +81,82 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
             self.assertEqual(skel_state.shape, (character.skeleton.size, 8))
             return character, skel_state
 
+        def _make_collision_character_and_skel_state(
+            self,
+        ) -> tuple[geo.Character, np.ndarray]:
+            character, _ = self._make_character_and_skel_state()
+            capsule = geo.TaperedCapsule(
+                parent=0,
+                transformation=np.eye(4, dtype=np.float32),
+                radius=np.array([1.0, 2.0], dtype=np.float32),
+                length=10.0,
+            )
+            character = character.with_collision_geometry([capsule])
+            self.assertEqual(len(character.collision_geometry), 1)
+
+            skel_state = np.zeros((character.skeleton.size, 8), dtype=np.float32)
+            skel_state[:, 6] = 1.0
+            skel_state[:, 7] = 1.0
+            return character, skel_state
+
+        def _make_mixed_collision_character_and_skel_state(
+            self,
+        ) -> tuple[geo.Character, np.ndarray]:
+            """Build a character with one capsule, one ellipsoid, and one box.
+
+            Each primitive has an identity local transform and a distinct parent
+            joint, so its world placement is fully determined by that joint's
+            state. The skel_state gives each joint a distinct translation, an
+            identity rotation, and a distinct (non-unit) scale so parent-scale
+            paths are exercised and independently verifiable.
+            """
+            character, _ = self._make_character_and_skel_state()
+            character = character.with_collision_geometry(
+                [
+                    geo.TaperedCapsule(
+                        parent=0,
+                        transformation=np.eye(4, dtype=np.float32),
+                        radius=np.array([1.0, 2.0], dtype=np.float32),
+                        length=10.0,
+                    ),
+                    geo.Ellipsoid(
+                        parent=1,
+                        transformation=np.eye(4, dtype=np.float32),
+                        radii=np.array([3.0, 2.0, 1.0], dtype=np.float32),
+                    ),
+                    geo.Box(
+                        parent=2,
+                        transformation=np.eye(4, dtype=np.float32),
+                        half_extents=np.array([4.0, 3.0, 2.0], dtype=np.float32),
+                    ),
+                ]
+            )
+            self.assertEqual(len(character.collision_geometry), 3)
+            self.assertGreaterEqual(character.skeleton.size, 3)
+
+            skel_state = np.zeros((character.skeleton.size, 8), dtype=np.float32)
+            skel_state[:, 0] = np.arange(character.skeleton.size, dtype=np.float32)
+            skel_state[:, 6] = 1.0
+            skel_state[:, 7] = 1.0 + 0.5 * np.arange(
+                character.skeleton.size, dtype=np.float32
+            )
+            return character, skel_state
+
         def _posed_mesh(self, character: geo.Character) -> geo.Mesh:
             joint_params = np.zeros(character.skeleton.size * 7, dtype=np.float32)
             return character.pose_mesh(joint_params)
 
-        def _solid_mesh_visibilities(self, mesh_handle: Any) -> list[bool]:
-            if isinstance(mesh_handle, list):
-                return [bool(part.handle.visible) for part in mesh_handle]
-            return [bool(mesh_handle.visible)]
+        def _cleanup_collision_handles(self, root: Any, handles: list[Any]) -> None:
+            for primitive_handles in handles:
+                if isinstance(primitive_handles, _CollisionCapsuleHandles):
+                    primitive_handles.cylinder.remove()
+                    primitive_handles.start_sphere.remove()
+                    primitive_handles.end_sphere.remove()
+                elif isinstance(primitive_handles, _CollisionEllipsoidHandles):
+                    primitive_handles.ellipsoid.remove()
+                else:
+                    primitive_handles.box.remove()
+            root.remove()
 
         def _make_uncolored_character(self, character: geo.Character) -> geo.Character:
             mesh = geo.Mesh(
@@ -149,6 +225,62 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
                     atol=1e-5,
                 )
 
+            positions = np.asarray(moved[:, :3] * 2.0, dtype=np.float32)
+            wxyzs = np.empty((moved.shape[0], 4), dtype=np.float32)
+            wxyzs[:, 0] = moved[:, 6]
+            wxyzs[:, 1:] = moved[:, 3:6]
+            expected_segments: list[list[np.ndarray]] = []
+            for child, parent in enumerate(character.skeleton.joint_parents):
+                parent_index = int(parent)
+                if 0 <= parent_index < positions.shape[0]:
+                    expected_segments.append(
+                        [positions[parent_index], positions[child]]
+                    )
+            bone_segments = np.asarray(expected_segments, dtype=np.float32)
+            update_joints_transforms(
+                handles,
+                bones_handle,
+                character,
+                positions,
+                wxyzs,
+                bone_segments,
+            )
+            for i, name in enumerate(character.skeleton.joint_names):
+                np.testing.assert_allclose(
+                    np.asarray(handles[name].position),
+                    positions[i],
+                    atol=1e-5,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(handles[name].wxyz),
+                    wxyzs[i],
+                    atol=1e-5,
+                )
+            np.testing.assert_allclose(
+                np.asarray(bones_handle.points), bone_segments, atol=1e-5
+            )
+
+            inferred_positions = np.asarray(moved[:, :3] * 3.0, dtype=np.float32)
+            update_joints_transforms(
+                handles,
+                bones_handle,
+                character,
+                inferred_positions,
+                wxyzs,
+            )
+            expected_inferred_segments = []
+            for child, parent in enumerate(character.skeleton.joint_parents):
+                parent_index = int(parent)
+                if 0 <= parent_index < inferred_positions.shape[0]:
+                    expected_inferred_segments.append(
+                        [inferred_positions[parent_index], inferred_positions[child]]
+                    )
+            np.testing.assert_allclose(
+                np.asarray(bones_handle.points),
+                np.asarray(expected_inferred_segments, dtype=np.float32),
+                atol=1e-5,
+            )
+
             for h in handles.values():
                 h.remove()
             bones_handle.remove()
@@ -192,6 +324,29 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
                 np.testing.assert_allclose(
                     np.asarray(bone.position),
                     moved[i, :3] * scale,
+                    atol=1e-5,
+                )
+
+            direct_positions = np.asarray(
+                moved[:, :3] * (scale + 1.0), dtype=np.float32
+            )
+            direct_wxyzs = np.empty((moved.shape[0], 4), dtype=np.float32)
+            direct_wxyzs[:, 0] = moved[:, 6]
+            direct_wxyzs[:, 1:] = moved[:, 3:6]
+            update_skinned_mesh_transforms(
+                skinned_handle,
+                direct_positions,
+                direct_wxyzs,
+            )
+            for i, bone in enumerate(skinned_handle.bones[: character.skeleton.size]):
+                np.testing.assert_allclose(
+                    np.asarray(bone.position),
+                    direct_positions[i],
+                    atol=1e-5,
+                )
+                np.testing.assert_allclose(
+                    np.asarray(bone.wxyz),
+                    direct_wxyzs[i],
                     atol=1e-5,
                 )
 
@@ -348,6 +503,256 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
                 )
             remove_character(skinned)
 
+        def test_collision_proxies_track_model_revealed_via_scene_tree(self) -> None:
+            # Regression: proxy visibility is driven solely by viser's scene-tree
+            # panel, which flips the root frame's visibility directly. Because
+            # update_character repositions proxies regardless of visibility, a
+            # proxy revealed after the model moved is already at the current pose
+            # rather than stranded at the rest pose.
+            character, skel_state = self._make_collision_character_and_skel_state()
+            handles = add_character(
+                self.server,
+                "scene_tree_char",
+                character,
+                skel_state,
+                collision_geometry=True,
+                collision_geometry_visible=False,
+            )
+            root = handles.collision_root_handle
+            self.assertIsNotNone(root)
+            assert root is not None
+            self.assertFalse(root.visible)
+            capsule_handles = handles.collision_handles[0]
+
+            # Move the model while the proxies remain hidden.
+            moved = skel_state.copy()
+            moved[0, 0] = 10.0
+            update_character(self.server, handles, character, moved)
+
+            # Reveal via the scene-tree path: flip root visibility directly, with
+            # no checkbox/on_show refresh.
+            root.visible = True
+
+            # Proxy is at the moved pose, not stranded at the rest pose.
+            np.testing.assert_allclose(
+                np.asarray(capsule_handles.start_sphere.position),
+                [0.1, 0.0, 0.0],
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(capsule_handles.end_sphere.position),
+                [0.2, 0.0, 0.0],
+                atol=1e-5,
+            )
+            remove_character(handles)
+
+        def test_add_collision_geometry_mixed_primitives(self) -> None:
+            character, skel_state = (
+                self._make_mixed_collision_character_and_skel_state()
+            )
+            ellipsoid_rotation = np.array(
+                [0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)], dtype=np.float32
+            )
+            box_rotation = np.array(
+                [np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)], dtype=np.float32
+            )
+            skel_state[1, 3:7] = ellipsoid_rotation
+            skel_state[2, 3:7] = box_rotation
+            # scale=1.0 so scene units equal momentum units for easy verification.
+            root, handles = add_collision_geometry(
+                self.server, "mixed_collision", character, skel_state, scale=1.0
+            )
+            self.assertIsNotNone(root)
+            self.assertEqual(len(handles), 3)
+            self.assertIsInstance(handles[0], _CollisionCapsuleHandles)
+            self.assertIsInstance(handles[1], _CollisionEllipsoidHandles)
+            self.assertIsInstance(handles[2], _CollisionBoxHandles)
+
+            # Ellipsoid (parent joint 1, identity local transform): centered at
+            # the parent translation. The ellipsoid is a unit-sphere mesh whose
+            # vertices are baked to the per-axis half-sizes (radii scaled by the
+            # parent joint scale), so its per-axis extent equals those half-sizes.
+            ellipsoid = handles[1].ellipsoid
+            np.testing.assert_allclose(
+                np.asarray(ellipsoid.position), skel_state[1, :3], atol=1e-5
+            )
+            # The UV-sphere tessellation samples discrete longitudes, so the
+            # measured per-axis extent is at most the true half-size and within a
+            # couple percent of it; the proportions still encode the radii.
+            ellipsoid_extent = np.max(np.abs(np.asarray(ellipsoid.vertices)), axis=0)
+            expected_radii = np.array([3.0, 2.0, 1.0]) * skel_state[1, 7]
+            np.testing.assert_array_less(ellipsoid_extent, expected_radii + 1e-4)
+            np.testing.assert_allclose(ellipsoid_extent, expected_radii, rtol=0.02)
+            np.testing.assert_allclose(
+                np.asarray(ellipsoid.wxyz),
+                [ellipsoid_rotation[3], *ellipsoid_rotation[:3]],
+                atol=1e-5,
+            )
+
+            # Box (parent joint 2): centered at the parent translation, with
+            # full dimensions = 2 * half_extents * parent joint scale.
+            box = handles[2].box
+            np.testing.assert_allclose(
+                np.asarray(box.position), skel_state[2, :3], atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(box.dimensions),
+                np.array([8.0, 6.0, 4.0]) * skel_state[2, 7],
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(box.wxyz), [box_rotation[3], *box_rotation[:3]], atol=1e-5
+            )
+
+            self._cleanup_collision_handles(root, handles)
+
+        def test_update_collision_geometry_mixed_primitives(self) -> None:
+            character, skel_state = (
+                self._make_mixed_collision_character_and_skel_state()
+            )
+            _root, handles = add_collision_geometry(
+                self.server, "mixed_collision_update", character, skel_state, scale=1.0
+            )
+
+            ellipsoid = handles[1].ellipsoid
+            box = handles[2].box
+            ellipsoid_before = np.asarray(ellipsoid.position).copy()
+            box_before = np.asarray(box.position).copy()
+
+            # Shift every joint by a known amount; primitives must follow.
+            shift = 7.0
+            moved = skel_state.copy()
+            moved[:, 0] += shift
+            update_collision_geometry(handles, character, moved, scale=1.0)
+
+            np.testing.assert_allclose(
+                np.asarray(ellipsoid.position),
+                ellipsoid_before + np.array([shift, 0.0, 0.0]),
+                atol=1e-5,
+            )
+            np.testing.assert_allclose(
+                np.asarray(box.position),
+                box_before + np.array([shift, 0.0, 0.0]),
+                atol=1e-5,
+            )
+
+            self._cleanup_collision_handles(_root, handles)
+
+        def test_add_collision_geometry_world_space_ellipsoid_and_box(self) -> None:
+            # World-fixed (parent=-1) ellipsoid and box with non-identity local rotation
+            # and translation. Complements test_add_collision_geometry_mixed_primitives
+            # (which parents the primitives to joints): this exercises the identity-parent
+            # fallback in viser_vis._collision_primitive_world_transform (world = identity
+            # @ local, parent scale 1.0), which the parented test does not cover.
+            character, skel_state = self._make_character_and_skel_state()
+
+            ellipsoid_rotation = np.array(
+                [0.0, 0.0, np.sqrt(0.5), np.sqrt(0.5)], dtype=np.float32
+            )
+            box_rotation = np.array(
+                [np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)], dtype=np.float32
+            )
+            ellipsoid_translation = np.array([3.0, 4.0, 5.0], dtype=np.float32)
+            box_translation = np.array([-1.0, -2.0, -3.0], dtype=np.float32)
+            ellipsoid_radii = np.array([3.0, 2.0, 1.0], dtype=np.float32)
+            box_half_extents = np.array([4.0, 3.0, 2.0], dtype=np.float32)
+
+            ellipsoid_transform = np.eye(4, dtype=np.float32)
+            ellipsoid_transform[:3, :3] = to_rotation_matrix_assume_normalized(
+                ellipsoid_rotation[None, :]
+            )[0]
+            ellipsoid_transform[:3, 3] = ellipsoid_translation
+            box_transform = np.eye(4, dtype=np.float32)
+            box_transform[:3, :3] = to_rotation_matrix_assume_normalized(
+                box_rotation[None, :]
+            )[0]
+            box_transform[:3, 3] = box_translation
+
+            character = character.with_collision_geometry(
+                [
+                    geo.Ellipsoid(
+                        parent=-1,
+                        transformation=ellipsoid_transform,
+                        radii=ellipsoid_radii,
+                    ),
+                    geo.Box(
+                        parent=-1,
+                        transformation=box_transform,
+                        half_extents=box_half_extents,
+                    ),
+                ]
+            )
+
+            # scale=1.0 so scene units equal momentum units for easy verification.
+            root, handles = add_collision_geometry(
+                self.server, "world_collision", character, skel_state, scale=1.0
+            )
+            self.assertEqual(len(handles), 2)
+            self.assertIsInstance(handles[0], _CollisionEllipsoidHandles)
+            self.assertIsInstance(handles[1], _CollisionBoxHandles)
+
+            # Identity parent transform: world center == local translation, the per-axis
+            # extent encodes the raw radii (parent scale 1.0), and the handle orientation
+            # equals the local rotation.
+            ellipsoid = handles[0].ellipsoid
+            np.testing.assert_allclose(
+                np.asarray(ellipsoid.position), ellipsoid_translation, atol=1e-5
+            )
+            ellipsoid_extent = np.max(np.abs(np.asarray(ellipsoid.vertices)), axis=0)
+            np.testing.assert_array_less(ellipsoid_extent, ellipsoid_radii + 1e-4)
+            np.testing.assert_allclose(ellipsoid_extent, ellipsoid_radii, rtol=0.02)
+            np.testing.assert_allclose(
+                np.asarray(ellipsoid.wxyz),
+                [ellipsoid_rotation[3], *ellipsoid_rotation[:3]],
+                atol=1e-5,
+            )
+
+            # Box: full dimensions = 2 * half_extents (parent joint scale 1.0).
+            box = handles[1].box
+            np.testing.assert_allclose(
+                np.asarray(box.position), box_translation, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(box.dimensions), 2.0 * box_half_extents, atol=1e-5
+            )
+            np.testing.assert_allclose(
+                np.asarray(box.wxyz), [box_rotation[3], *box_rotation[:3]], atol=1e-5
+            )
+
+            self._cleanup_collision_handles(root, handles)
+
+        def test_add_character_includes_mixed_collision_geometry(self) -> None:
+            character, skel_state = (
+                self._make_mixed_collision_character_and_skel_state()
+            )
+            handles = add_character(
+                self.server,
+                "char_mixed_collision",
+                character,
+                skel_state,
+                collision_geometry=True,
+            )
+            self.assertEqual(len(handles.collision_handles), 3)
+            self.assertIsInstance(
+                handles.collision_handles[1], _CollisionEllipsoidHandles
+            )
+            self.assertIsInstance(handles.collision_handles[2], _CollisionBoxHandles)
+
+            box = handles.collision_handles[2].box
+            box_before = float(np.asarray(box.position)[0])
+            moved = skel_state.copy()
+            moved[:, 0] += 5.0
+            update_character(self.server, handles, character, moved)
+            expected_shift = 5.0 * 0.01  # default CM_TO_M scale
+            np.testing.assert_allclose(
+                float(np.asarray(box.position)[0]),
+                box_before + expected_shift,
+                atol=1e-5,
+            )
+
+            remove_character(handles)
+            self.assertEqual(handles.collision_handles, [])
+
         def test_xyzw_to_wxyz(self) -> None:
             # xyzw [0.1, 0.2, 0.3, 0.9] -> wxyz [0.9, 0.1, 0.2, 0.3]
             q_xyzw = np.array([0.1, 0.2, 0.3, 0.9])
@@ -363,8 +768,6 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
                 _normalize_param_limit("root_tx", -1e35, 1e35), (-200.0, 200.0)
             )
             # Rotation params get clamped to ±π.
-            import math
-
             lo, hi = _normalize_param_limit("hip_rx", -1e35, 1e35)
             self.assertAlmostEqual(lo, -math.pi)
             self.assertAlmostEqual(hi, math.pi)
@@ -400,96 +803,6 @@ if _HAS_VISER:  # noqa: C901 — gating block intentionally wraps the whole suit
             self.assertGreater(len(events), 0)
             for s in sliders:
                 s.remove()
-
-        def test_add_wireframe_toggle(self) -> None:
-            character, skel_state = self._make_character_and_skel_state()
-            posed_mesh = self._posed_mesh(character)
-            handles = add_character(
-                self.server, "test_wf", character, skel_state, posed_mesh=posed_mesh
-            )
-            self.assertIsNotNone(handles.mesh_handle)
-            self.assertIsNotNone(handles.wireframe_handle)
-
-            # Default initial_value=False: solid visible, wireframe hidden.
-            cb = add_wireframe_toggle(self.server, handles)
-            self.assertEqual(
-                self._solid_mesh_visibilities(handles.mesh_handle),
-                [True] * len(self._solid_mesh_visibilities(handles.mesh_handle)),
-            )
-            self.assertFalse(handles.wireframe_handle.visible)
-
-            # Flip the checkbox; visibility should swap.
-            cb.value = True
-            solid_visibilities = self._solid_mesh_visibilities(handles.mesh_handle)
-            self.assertEqual(
-                solid_visibilities,
-                [False] * len(solid_visibilities),
-            )
-            self.assertTrue(handles.wireframe_handle.visible)
-
-            cb.remove()
-            remove_character(handles)
-
-            uncolored_character = self._make_uncolored_character(character)
-            skinned = add_character(
-                self.server,
-                "test_wf_skinned",
-                uncolored_character,
-                skel_state,
-                use_skinned_mesh=True,
-            )
-            self.assertIsNotNone(skinned.mesh_handle)
-            self.assertIsNone(skinned.wireframe_handle)
-
-            skinned_cb = add_wireframe_toggle(self.server, skinned)
-            self.assertTrue(skinned.mesh_handle.visible)
-            self.assertFalse(skinned.mesh_handle.wireframe)
-
-            skinned_cb.value = True
-            self.assertTrue(skinned.mesh_handle.visible)
-            self.assertTrue(skinned.mesh_handle.wireframe)
-
-            skinned_cb.remove()
-            remove_character(skinned)
-
-            colored_character, colored_skel_state = (
-                self._make_colored_skinned_character_and_skel_state()
-            )
-            colored_skinned = add_character(
-                self.server,
-                "test_wf_color_skinned",
-                colored_character,
-                colored_skel_state,
-                use_skinned_mesh=True,
-            )
-            self.assertIsInstance(colored_skinned.mesh_handle, list)
-            self.assertIsNone(colored_skinned.wireframe_handle)
-
-            colored_skinned_cb = add_wireframe_toggle(self.server, colored_skinned)
-            for part in colored_skinned.mesh_handle:
-                self.assertTrue(part.handle.visible)
-                self.assertFalse(part.handle.wireframe)
-
-            colored_skinned_cb.value = True
-            for part in colored_skinned.mesh_handle:
-                self.assertTrue(part.handle.visible)
-                self.assertTrue(part.handle.wireframe)
-
-            moved = colored_skel_state.copy()
-            moved[:, 2] += 0.5
-            update_character(self.server, colored_skinned, colored_character, moved)
-            for part in colored_skinned.mesh_handle:
-                for i, bone in enumerate(
-                    part.handle.bones[: colored_character.skeleton.size]
-                ):
-                    np.testing.assert_allclose(
-                        np.asarray(bone.position),
-                        moved[i, :3] * 0.01,
-                        atol=1e-5,
-                    )
-
-            colored_skinned_cb.remove()
-            remove_character(colored_skinned)
 
         def test_add_log_panel(self) -> None:
             panel = add_log_panel(self.server, echo_to_stdout=False)

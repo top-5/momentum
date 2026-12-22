@@ -13,6 +13,26 @@ on:
     tags:
       - 'v*'
 
+  # Validate wheel packaging before merging changes that affect it.
+  pull_request:
+    paths:
+      - ".github/actions/**"
+      - ".github/workflows/publish_to_pypi.yml"
+      - "CMakeLists.txt"
+      - "cmake/**"
+      - "pixi.lock"
+      - "pixi.toml"
+      - "pymomentum/**"
+      - "pyproject-pypi.toml.j2"
+      - "scripts/demote_gnu_unique_symbols.py"
+      - "scripts/detect_container_engine.sh"
+      - "scripts/generate_pyproject.py"
+      - "scripts/*wheel*.py"
+
+  # Build the macOS and Windows wheels weekly; pull requests and pushes to main build only the Linux wheels
+  schedule:
+    - cron: '23 6 * * SUN' # Runs at 06:23 UTC every Sunday
+
   # Allow manual trigger for testing builds or publishing
   workflow_dispatch:
     inputs:
@@ -33,27 +53,31 @@ on:
         default: false
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  # Linux CPU wheels are built with cibuildwheel (for manylinux_2_28 compatibility)
-  build_cpu_wheels_linux:
-    name: pypi-cpu-linux (cibuildwheel)
+  # Linux core and CPU wheels are built with cibuildwheel (for manylinux_2_28 compatibility)
+  build_core_and_cpu_wheels_linux:
+    name: pypi-${{ matrix.package-variant }}-linux (cibuildwheel)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        package-variant: [core, cpu]
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0  # Fetch full history for setuptools_scm version detection
           fetch-tags: true  # Ensure all tags are fetched
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -64,87 +88,128 @@ jobs:
         run: |
           python scripts/generate_pyproject.py
           # Set a default pyproject.toml for the initial cibuildwheel setup.
-          # IMPORTANT: Use py312 as base but broaden requires-python to ">=3.12"
-          # so cibuildwheel doesn't skip cp313 (the per-version pyproject with
-          # strict bounds is swapped in by the before-build hook for each build).
-          cp pyproject-pypi-cpu-py312.toml pyproject.toml
-          sed -i 's/requires-python = ">=3.12,<3.13"/requires-python = ">=3.12"/' pyproject.toml
+          # The generated pyproject uses the full supported Python range so
+          # cibuildwheel does not skip cp313 before the per-build pyproject is
+          # swapped in by the before-build hook.
+          cp pyproject-pypi-${{ matrix.package-variant }}-py312.toml pyproject.toml
+
+      - name: Prepare ccache mount (Linux)
+        run: mkdir -p .ccache
+
+      - name: Cache ccache (Linux)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ github.workflow }}-linux-${{ matrix.package-variant }}-${{ hashFiles('pixi.lock', 'pyproject-pypi.toml.j2', 'CMakeLists.txt', 'cmake/**', 'momentum/**', 'pymomentum/**', 'axel/**') }}
+          restore-keys: |
+            ${{ github.workflow }}-linux-${{ matrix.package-variant }}-
+            ${{ github.workflow }}-linux-
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@ee02a1537ce3071a004a6b08c41e72f0fdc42d9a # v3.4.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v3.4.3.5
+        env:
+          PYMOMENTUM_VARIANT: ${{ matrix.package-variant }}
+          CIBW_BUILD: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true'))) && 'cp312-* cp313-*' || 'cp312-*' }}
+          CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}/.ccache:/ccache"
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - name: Finalize ccache mount (Linux)
+        run: |
+          if [ ! -d .ccache ] || [ -z "$(ls -A .ccache 2>/dev/null)" ]; then
+            echo "::warning::.ccache was not populated by cibuildwheel; no Linux compiler cache will be saved"
+            exit 0
+          fi
+          # cibuildwheel's manylinux container runs as root, so make the cache
+          # readable by the post-job actions/cache save step on the host.
+          sudo chown -R "$(id -u):$(id -g)" .ccache
+          du -sh .ccache
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wheels-cpu-linux
+          name: wheels-${{ matrix.package-variant }}-linux
           path: ./wheelhouse/*.whl
 
-  # CPU wheels are built with pixi (non-Linux platforms)
-  # Linux CPU wheels are handled by build_cpu_wheels_linux above using cibuildwheel
-  build_cpu_wheels:
-    name: pypi-cpu-py${{ matrix.python-version }}-${{ matrix.os-short }}
+  # Core and CPU wheels are built with pixi (non-Linux platforms)
+  # Linux wheels are handled by build_core_and_cpu_wheels_linux above using cibuildwheel
+  build_core_and_cpu_wheels:
+    name: pypi-${{ matrix.package-variant }}-py${{ matrix.python-version }}-${{ matrix.os-short }}
     runs-on: ${{ matrix.os }}
     # Force UTF-8 mode on Windows to prevent UnicodeDecodeError in pip resolver
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
     strategy:
       fail-fast: true
       matrix:
-        os: [macos-14, windows-latest]
+        os: [macos-15, windows-latest]
         python-version: ['3.12', '3.13']
+        package-variant: [core, cpu]
         include:
           - python-version: '3.12'
             pixi-environment: py312
           - python-version: '3.13'
             pixi-environment: py313
-          - os: macos-14
+          - os: macos-15
             os-short: mac-arm64
           - os: windows-latest
             os-short: win64
     steps:
       # Skip Python 3.13 builds on regular commits to reduce CI cost
       # Python 3.13 builds will still run when publishing (tags or manual workflow_dispatch with publish=true)
+      # macOS and Windows wheels build only in the weekly run, on tags and on manual runs
       - name: Check if should run
         id: should_run
         run: |
-          if [[ "${{ matrix.python-version }}" == "3.13" ]]; then
-            if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "true" ]] || \
-               [[ "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" == "true" ]]; then
-              echo "run=true" >> $GITHUB_OUTPUT
-            else
-              echo "run=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "run=true" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
+          $run = ("${{ matrix.python-version }}" -ne "3.13" -or `
+            "${{ startsWith(github.ref, 'refs/tags/v') }}" -eq "true" -or `
+            "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" -eq "true") -and `
+            ($env:RUNNER_OS -eq "Linux" -or "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}" -eq "true")
+          "run=$($run.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        shell: pwsh
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.should_run.outputs.run == 'true'
         with:
           submodules: recursive
           fetch-depth: 0  # Fetch full history for setuptools_scm version detection
           fetch-tags: true  # Ensure all tags are fetched
 
+      - name: Set up Windows compiler cache
+        if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
+        uses: ./.github/actions/setup-windows-sccache
+        with:
+          cache-key: ${{ github.workflow }}-${{ matrix.os }}-sccache-${{ matrix.package-variant }}-py${{ matrix.python-version }}-${{ hashFiles('pixi.lock', 'pyproject-pypi.toml.j2', 'CMakeLists.txt', 'cmake/**', 'momentum/**', 'pymomentum/**', 'axel/**') }}
+          restore-keys: |
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-${{ matrix.package-variant }}-py${{ matrix.python-version }}-
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-${{ matrix.package-variant }}-
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-
+
       # ccache for macOS
       - name: Set up ccache (macOS)
         if: steps.should_run.outputs.run == 'true' && runner.os == 'macOS'
-        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
         with:
-          key: ${{ github.workflow }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          key: ${{ github.workflow }}-${{ matrix.package-variant }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          # ccache-action appends a timestamp when saving; restore keys are the timestamp-free prefixes.
+          restore-keys: |
+            ${{ github.workflow }}-${{ matrix.package-variant }}-${{ matrix.os }}-py${{ matrix.python-version }}
+          max-size: 2G
 
-      # sccache for Windows
-      - name: Set up sccache (Windows)
-        if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+      # The Windows core wheel contains the CUDA rasterizer binding, which needs the CUDA toolkit to build
+      - name: Setup CUDA
+        if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows' && matrix.package-variant == 'core'
+        uses: ./.github/actions/setup-cuda
+        with:
+          cuda-version: "12.9.0"
 
       - name: Set up pixi
         if: steps.should_run.outputs.run == 'true'
-        uses: prefix-dev/setup-pixi@82d477f15f3a381dbcc8adc1206ce643fe110fb7 # v0.9.5
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-write: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
           environments: ${{ matrix.pixi-environment }}
 
       - name: Generate pyproject configs
@@ -155,19 +220,21 @@ jobs:
         if: steps.should_run.outputs.run == 'true'
         run: pixi run -e ${{ matrix.pixi-environment }} wheel_clean
 
-      - name: Build CPU wheel
+      - name: Build wheel
         if: steps.should_run.outputs.run == 'true'
         run: pixi run -e ${{ matrix.pixi-environment }} wheel_build
         env:
+          PYMOMENTUM_VARIANT: ${{ matrix.package-variant }}
           # Enable compiler caching: ccache on macOS, sccache on Windows
           CMAKE_C_COMPILER_LAUNCHER: ${{ runner.os == 'Windows' && 'sccache' || 'ccache' }}
           CMAKE_CXX_COMPILER_LAUNCHER: ${{ runner.os == 'Windows' && 'sccache' || 'ccache' }}
-          SCCACHE_GHA_ENABLED: ${{ runner.os == 'Windows' && 'true' || '' }}
 
-      # Repair wheel on Windows using delvewheel (bundles DLLs)
-      - name: Repair wheel (Windows)
-        if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
+      # Repair wheel on macOS/Windows to bundle non-Python shared libraries
+      - name: Repair wheel (macOS/Windows)
+        if: steps.should_run.outputs.run == 'true' && runner.os != 'Linux'
         run: pixi run -e ${{ matrix.pixi-environment }} wheel_repair
+        env:
+          PYMOMENTUM_VARIANT: ${{ matrix.package-variant }}
 
       - name: Print ccache stats (macOS)
         if: steps.should_run.outputs.run == 'true' && runner.os == 'macOS'
@@ -179,9 +246,9 @@ jobs:
 
       - name: Upload wheel artifacts
         if: steps.should_run.outputs.run == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: wheels-cpu-${{ matrix.os }}-py${{ matrix.python-version }}
+          name: wheels-${{ matrix.package-variant }}-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/*.whl
           retention-days: 7
 
@@ -194,6 +261,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+      SCCACHE_CACHE_SIZE: "2G"
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache
     strategy:
       fail-fast: true
       matrix:
@@ -208,52 +277,54 @@ jobs:
             os-short: win64
     steps:
       # Skip Python 3.13 builds on regular commits to reduce CI cost
+      # macOS and Windows wheels build only in the weekly run, on tags and on manual runs
       - name: Check if should run
         id: should_run
         run: |
-          if [[ "${{ matrix.python-version }}" == "3.13" ]]; then
-            if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "true" ]] || \
-               [[ "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" == "true" ]]; then
-              echo "run=true" >> $GITHUB_OUTPUT
-            else
-              echo "run=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "run=true" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
+          $run = ("${{ matrix.python-version }}" -ne "3.13" -or `
+            "${{ startsWith(github.ref, 'refs/tags/v') }}" -eq "true" -or `
+            "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" -eq "true") -and `
+            ($env:RUNNER_OS -eq "Linux" -or "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}" -eq "true")
+          "run=$($run.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        shell: pwsh
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.should_run.outputs.run == 'true'
         with:
           submodules: recursive
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Set up sccache (Windows)
+      - name: Set up Windows compiler cache
         if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
-        uses: mozilla-actions/sccache-action@9e7fa8a12102821edf02ca5dbea1acd0f89a2696 # v0.0.10
+        uses: ./.github/actions/setup-windows-sccache
+        with:
+          cache-key: ${{ github.workflow }}-${{ matrix.os }}-sccache-gpu-py${{ matrix.python-version }}-${{ hashFiles('pixi.lock', 'pyproject-pypi.toml.j2', 'CMakeLists.txt', 'cmake/**', 'momentum/**', 'pymomentum/**', 'axel/**') }}
+          restore-keys: |
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-gpu-py${{ matrix.python-version }}-
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-gpu-
+            ${{ github.workflow }}-${{ matrix.os }}-sccache-
+
+      - name: Setup CUDA
+        if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
+        uses: ./.github/actions/setup-cuda
+        with:
+          cuda-version: "12.9.0"
 
       - name: Set up pixi
         if: steps.should_run.outputs.run == 'true'
-        uses: prefix-dev/setup-pixi@82d477f15f3a381dbcc8adc1206ce643fe110fb7 # v0.9.5
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-write: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
           environments: ${{ matrix.pixi-environment }}
-
-      # Override CPU PyTorch with CUDA-enabled PyTorch for GPU builds
-      - name: Install CUDA PyTorch
-        if: steps.should_run.outputs.run == 'true'
-        run: pixi run -e ${{ matrix.pixi-environment }} python -m pip install "torch>=2.8.0,<2.9" --index-url https://download.pytorch.org/whl/cu129 --force-reinstall
-        shell: bash
 
       - name: Clean distribution artifacts
         if: steps.should_run.outputs.run == 'true'
         run: pixi run -e ${{ matrix.pixi-environment }} wheel_clean
 
-      # Build GPU wheel using variant-aware pixi task (PYMOMENTUM_VARIANT=gpu)
+      # Build GPU wheel using variant-aware pixi task
       - name: Build GPU wheel
         if: steps.should_run.outputs.run == 'true'
         run: pixi run -e ${{ matrix.pixi-environment }} wheel_build
@@ -261,7 +332,6 @@ jobs:
           PYMOMENTUM_VARIANT: gpu
           CMAKE_C_COMPILER_LAUNCHER: sccache
           CMAKE_CXX_COMPILER_LAUNCHER: sccache
-          SCCACHE_GHA_ENABLED: "true"
 
       # Repair GPU wheel on Windows using variant-aware pixi task
       - name: Repair wheel (Windows)
@@ -273,20 +343,18 @@ jobs:
       - name: Verify GPU wheel name
         if: steps.should_run.outputs.run == 'true'
         run: |
-          echo "Built wheels:"
-          ls -lh dist/*.whl
-          if ls dist/pymomentum_gpu-*.whl 1>/dev/null 2>&1; then
-            echo "✓ GPU wheel found with correct package name"
-          else
-            echo "✗ ERROR: No pymomentum_gpu wheel found! Check PYMOMENTUM_VARIANT and pyproject.toml."
-            ls -la dist/
+          $wheels = Get-ChildItem -Path dist -Filter "*.whl" -File
+          Write-Host "Built wheels:"
+          $wheels | ForEach-Object { Write-Host $_.FullName }
+          if (-not ($wheels | Where-Object { $_.Name -like "pymomentum_gpu-*.whl" })) {
+            Write-Error "No pymomentum_gpu wheel found. Check PYMOMENTUM_VARIANT and pyproject.toml."
             exit 1
-          fi
-          if ls dist/pymomentum_cpu-*.whl 1>/dev/null 2>&1; then
-            echo "✗ ERROR: CPU wheel found in GPU build! The build used wrong pyproject.toml."
+          }
+          if ($wheels | Where-Object { $_.Name -like "pymomentum_core-*.whl" -or $_.Name -like "pymomentum_cpu-*.whl" -or $_.Name -like "pymomentum-*.whl" }) {
+            Write-Error "Non-GPU wheel found in GPU build. The build used wrong pyproject.toml."
             exit 1
-          fi
-        shell: bash
+          }
+        shell: pwsh
 
       - name: Print sccache stats (Windows)
         if: steps.should_run.outputs.run == 'true' && runner.os == 'Windows'
@@ -294,27 +362,27 @@ jobs:
 
       - name: Upload wheel artifacts
         if: steps.should_run.outputs.run == 'true'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-gpu-${{ matrix.os }}-py${{ matrix.python-version }}
           path: dist/*.whl
           retention-days: 7
 
   # Linux GPU wheels are built with cibuildwheel (for manylinux_2_28 compatibility)
-  # Same approach as build_cpu_wheels_linux but with PYMOMENTUM_VARIANT=gpu
+  # Same approach as build_core_and_cpu_wheels_linux but with PYMOMENTUM_VARIANT=gpu
   build_gpu_wheels_linux:
     name: pypi-gpu-linux (cibuildwheel)
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           submodules: recursive
           fetch-depth: 0  # Fetch full history for setuptools_scm version detection
           fetch-tags: true  # Ensure all tags are fetched
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
 
@@ -324,16 +392,40 @@ jobs:
       - name: Generate pyproject.toml
         run: |
           python scripts/generate_pyproject.py
-          # Use GPU py312 as base but broaden requires-python to ">=3.12"
-          # so cibuildwheel doesn't skip cp313 (the per-version pyproject with
-          # strict bounds is swapped in by the before-build hook for each build).
+          # Use GPU py312 as the default pyproject for cibuildwheel setup. The
+          # generated metadata uses the full supported Python range so cp313 is
+          # not skipped before the before-build hook swaps the per-build file.
           cp pyproject-pypi-gpu-py312.toml pyproject.toml
-          sed -i 's/requires-python = ">=3.12,<3.13"/requires-python = ">=3.12"/' pyproject.toml
+
+      - name: Prepare ccache mount (Linux)
+        run: mkdir -p .ccache
+
+      - name: Cache ccache (Linux)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ github.workflow }}-linux-gpu-${{ hashFiles('pixi.lock', 'pyproject-pypi.toml.j2', 'CMakeLists.txt', 'cmake/**', 'momentum/**', 'pymomentum/**', 'axel/**') }}
+          restore-keys: |
+            ${{ github.workflow }}-linux-gpu-
+            ${{ github.workflow }}-linux-
 
       - name: Build wheels
-        uses: pypa/cibuildwheel@ee02a1537ce3071a004a6b08c41e72f0fdc42d9a # v3.4.1
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v3.4.3.5
         env:
           PYMOMENTUM_VARIANT: gpu
+          CIBW_BUILD: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true'))) && 'cp312-* cp313-*' || 'cp312-*' }}
+          CIBW_CONTAINER_ENGINE: "docker; create_args: --volume=${{ github.workspace }}/.ccache:/ccache"
+
+      - name: Finalize ccache mount (Linux)
+        run: |
+          if [ ! -d .ccache ] || [ -z "$(ls -A .ccache 2>/dev/null)" ]; then
+            echo "::warning::.ccache was not populated by cibuildwheel; no Linux compiler cache will be saved"
+            exit 0
+          fi
+          # cibuildwheel's manylinux container runs as root, so make the cache
+          # readable by the post-job actions/cache save step on the host.
+          sudo chown -R "$(id -u):$(id -g)" .ccache
+          du -sh .ccache
 
       - name: Verify GPU wheel names
         run: |
@@ -346,12 +438,12 @@ jobs:
             ls -la ./wheelhouse/
             exit 1
           fi
-          if ls ./wheelhouse/pymomentum_cpu-*.whl 1>/dev/null 2>&1; then
-            echo "✗ ERROR: CPU wheel found in GPU build!"
+          if ls ./wheelhouse/pymomentum_core-*.whl 1>/dev/null 2>&1 || ls ./wheelhouse/pymomentum_cpu-*.whl 1>/dev/null 2>&1 || ls ./wheelhouse/pymomentum-*.whl 1>/dev/null 2>&1; then
+            echo "✗ ERROR: Non-GPU wheel found in GPU build!"
             exit 1
           fi
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: wheels-gpu-linux
           path: ./wheelhouse/*.whl
@@ -360,12 +452,60 @@ jobs:
   # Tests all build variants with same skip logic as builds (py3.13 only on tags/releases)
   test_pip_wheels:
     name: Test pip wheel - ${{ matrix.variant }}-py${{ matrix.python-version }}-${{ matrix.os-short }}
-    needs: [build_cpu_wheels_linux, build_cpu_wheels, build_gpu_wheels, build_gpu_wheels_linux]
+    needs: [build_core_and_cpu_wheels_linux, build_core_and_cpu_wheels, build_gpu_wheels, build_gpu_wheels_linux]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # Linux core - always test py3.12
+          - os: ubuntu-latest
+            os-short: linux
+            variant: core
+            python-version: '3.12'
+            pixi-environment: py312
+            artifact-pattern: wheels-core-linux
+            wheel-type: core
+          # Linux core - py3.13 only on tags/releases
+          - os: ubuntu-latest
+            os-short: linux
+            variant: core
+            python-version: '3.13'
+            pixi-environment: py313
+            artifact-pattern: wheels-core-linux
+            wheel-type: core
+          # macOS core - always test py3.12
+          - os: macos-15
+            os-short: mac-arm64
+            variant: core
+            python-version: '3.12'
+            pixi-environment: py312
+            artifact-pattern: wheels-core-macos-15-py3.12
+            wheel-type: core
+          # macOS core - py3.13 only on tags/releases
+          - os: macos-15
+            os-short: mac-arm64
+            variant: core
+            python-version: '3.13'
+            pixi-environment: py313
+            artifact-pattern: wheels-core-macos-15-py3.13
+            wheel-type: core
+          # Windows core - always test py3.12
+          - os: windows-latest
+            os-short: win64
+            variant: core
+            python-version: '3.12'
+            pixi-environment: py312
+            artifact-pattern: wheels-core-windows-latest-py3.12
+            wheel-type: core
+          # Windows core - py3.13 only on tags/releases
+          - os: windows-latest
+            os-short: win64
+            variant: core
+            python-version: '3.13'
+            pixi-environment: py313
+            artifact-pattern: wheels-core-windows-latest-py3.13
+            wheel-type: core
           # Linux CPU - always test py3.12
           - os: ubuntu-latest
             os-short: linux
@@ -373,6 +513,7 @@ jobs:
             python-version: '3.12'
             pixi-environment: py312
             artifact-pattern: wheels-cpu-linux
+            core-artifact-pattern: wheels-core-linux
             wheel-type: cpu
           # Linux CPU - py3.13 only on tags/releases
           - os: ubuntu-latest
@@ -381,22 +522,25 @@ jobs:
             python-version: '3.13'
             pixi-environment: py313
             artifact-pattern: wheels-cpu-linux
+            core-artifact-pattern: wheels-core-linux
             wheel-type: cpu
-          # macOS - always test py3.12
-          - os: macos-14
+          # macOS CPU - always test py3.12
+          - os: macos-15
             os-short: mac-arm64
             variant: cpu
             python-version: '3.12'
             pixi-environment: py312
-            artifact-pattern: wheels-cpu-macos-14-py3.12
+            artifact-pattern: wheels-cpu-macos-15-py3.12
+            core-artifact-pattern: wheels-core-macos-15-py3.12
             wheel-type: cpu
-          # macOS - py3.13 only on tags/releases
-          - os: macos-14
+          # macOS CPU - py3.13 only on tags/releases
+          - os: macos-15
             os-short: mac-arm64
             variant: cpu
             python-version: '3.13'
             pixi-environment: py313
-            artifact-pattern: wheels-cpu-macos-14-py3.13
+            artifact-pattern: wheels-cpu-macos-15-py3.13
+            core-artifact-pattern: wheels-core-macos-15-py3.13
             wheel-type: cpu
           # Windows CPU - always test py3.12
           - os: windows-latest
@@ -405,6 +549,7 @@ jobs:
             python-version: '3.12'
             pixi-environment: py312
             artifact-pattern: wheels-cpu-windows-latest-py3.12
+            core-artifact-pattern: wheels-core-windows-latest-py3.12
             wheel-type: cpu
           # Windows CPU - py3.13 only on tags/releases
           - os: windows-latest
@@ -413,6 +558,7 @@ jobs:
             python-version: '3.13'
             pixi-environment: py313
             artifact-pattern: wheels-cpu-windows-latest-py3.13
+            core-artifact-pattern: wheels-core-windows-latest-py3.13
             wheel-type: cpu
           # Windows GPU - always test py3.12
           - os: windows-latest
@@ -421,6 +567,7 @@ jobs:
             python-version: '3.12'
             pixi-environment: py312
             artifact-pattern: wheels-gpu-windows-latest-py3.12
+            core-artifact-pattern: wheels-core-windows-latest-py3.12
             wheel-type: gpu
           # Windows GPU - py3.13 only on tags/releases
           - os: windows-latest
@@ -429,6 +576,7 @@ jobs:
             python-version: '3.13'
             pixi-environment: py313
             artifact-pattern: wheels-gpu-windows-latest-py3.13
+            core-artifact-pattern: wheels-core-windows-latest-py3.13
             wheel-type: gpu
           # Linux GPU - always test py3.12
           - os: ubuntu-latest
@@ -437,6 +585,7 @@ jobs:
             python-version: '3.12'
             pixi-environment: py312
             artifact-pattern: wheels-gpu-linux
+            core-artifact-pattern: wheels-core-linux
             wheel-type: gpu
           # Linux GPU - py3.13 only on tags/releases
           - os: ubuntu-latest
@@ -445,51 +594,54 @@ jobs:
             python-version: '3.13'
             pixi-environment: py313
             artifact-pattern: wheels-gpu-linux
+            core-artifact-pattern: wheels-core-linux
             wheel-type: gpu
 
     steps:
-      # Skip py3.13 tests on regular commits (same logic as builds)
+      # Skip py3.13 tests on regular commits, and macOS and Windows tests outside the weekly run, tags and manual runs (same logic as builds)
       - name: Check if should run
         id: should_run
         run: |
-          if [[ "${{ matrix.python-version }}" == "3.13" ]]; then
-            if [[ "${{ startsWith(github.ref, 'refs/tags/v') }}" == "true" ]] || \
-               [[ "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" == "true" ]]; then
-              echo "run=true" >> $GITHUB_OUTPUT
-            else
-              echo "run=false" >> $GITHUB_OUTPUT
-            fi
-          else
-            echo "run=true" >> $GITHUB_OUTPUT
-          fi
-        shell: bash
+          $run = ("${{ matrix.python-version }}" -ne "3.13" -or `
+            "${{ startsWith(github.ref, 'refs/tags/v') }}" -eq "true" -or `
+            "${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true') }}" -eq "true") -and `
+            ($env:RUNNER_OS -eq "Linux" -or "${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v') }}" -eq "true")
+          "run=$($run.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+        shell: pwsh
 
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.should_run.outputs.run == 'true'
         with:
           submodules: recursive
 
       - name: Set up pixi
         if: steps.should_run.outputs.run == 'true'
-        uses: prefix-dev/setup-pixi@82d477f15f3a381dbcc8adc1206ce643fe110fb7 # v0.9.5
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
         with:
           pixi-version: latest
           cache: true
-          cache-write: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-write: ${{ (github.event_name == 'push' || github.event_name == 'schedule') && github.ref == 'refs/heads/main' }}
           environments: ${{ matrix.pixi-environment }}
 
       - name: Download wheel artifacts
         if: steps.should_run.outputs.run == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           pattern: ${{ matrix.artifact-pattern }}
           merge-multiple: true
 
+      - name: Download matching core wheel artifacts
+        if: steps.should_run.outputs.run == 'true' && matrix.variant != 'core'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: ${{ matrix.core-artifact-pattern }}
+          merge-multiple: true
+
       - name: List downloaded wheels
         if: steps.should_run.outputs.run == 'true'
-        run: ls -lh dist/
-        shell: bash
+        run: pixi run -e ${{ matrix.pixi-environment }} python -c "from pathlib import Path; [print(path) for path in sorted(Path('dist').glob('*'))]"
 
       # Run test_wheel.py directly to test pre-built wheel artifacts
       # We don't use `pixi run wheel_test` because it has a depends-on: wheel_build
@@ -501,9 +653,119 @@ jobs:
           WHEEL_TEST_TYPE: ${{ matrix.wheel-type }}
         run: pixi run -e ${{ matrix.pixi-environment }} python scripts/test_wheel.py
 
+  # GPU smoke tests require a runner with a visible CUDA device and a driver
+  # new enough for the CUDA PyTorch build. Windows GPU wheels are still covered
+  # by the regular install/import tests above; the strict CUDA execution test is
+  # Linux-only because the available Windows GPU runner driver is too old for
+  # cu129.
+  test_gpu_wheels_with_cuda:
+    name: Test GPU wheel with CUDA - py${{ matrix.python-version }}-${{ matrix.os-short }}
+    needs: [build_core_and_cpu_wheels_linux, build_gpu_wheels_linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: 4-core-ubuntu-gpu-t4
+            os-short: linux-gpu
+            python-version: '3.12'
+            artifact-pattern: wheels-gpu-linux
+            require-triton: "true"
+          - os: 4-core-ubuntu-gpu-t4
+            os-short: linux-gpu
+            python-version: '3.13'
+            artifact-pattern: wheels-gpu-linux
+            require-triton: "true"
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      # Skip Python 3.13 tests on regular commits (same logic as builds).
+      - name: Check if should run
+        id: should_run
+        env:
+          MATRIX_PYTHON_VERSION: ${{ matrix.python-version }}
+          RUN_PY313: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && (github.event.inputs.publish == 'true' || github.event.inputs.force_all_builds == 'true')) }}
+        run: python -c "import os; run = os.environ['MATRIX_PYTHON_VERSION'] != '3.13' or os.environ['RUN_PY313'] == 'true'; print('run=' + str(run).lower(), file=open(os.environ['GITHUB_OUTPUT'], 'a'))"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.should_run.outputs.run == 'true'
+
+      - name: Download wheel artifacts
+        if: steps.should_run.outputs.run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: ${{ matrix.artifact-pattern }}
+          merge-multiple: true
+      - name: Download matching core wheel artifacts
+        if: steps.should_run.outputs.run == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: wheels-core-linux
+          merge-multiple: true
+
+      - name: List downloaded wheels
+        if: steps.should_run.outputs.run == 'true'
+        run: python -c "from pathlib import Path; [print(path) for path in sorted(Path('dist').glob('*'))]"
+
+      - name: Test GPU wheel with CUDA
+        if: steps.should_run.outputs.run == 'true'
+        env:
+          WHEEL_TEST_PYTHON_VERSION: cp${{ matrix.python-version == '3.12' && '312' || '313' }}
+          WHEEL_TEST_TYPE: gpu
+          WHEEL_TEST_REQUIRE_CUDA: "1"
+          WHEEL_TEST_REQUIRE_TRITON: ${{ matrix.require-triton }}
+          WHEEL_TEST_FORCE_LOCAL: "1"
+        run: python scripts/test_wheel.py
+
+  # PyPI/TestPyPI trusted publishing must be configured for each environment
+  # name below before a release can publish these split distributions.
+  publish_core:
+    name: Publish pymomentum-core to PyPI
+    needs: [build_core_and_cpu_wheels_linux, build_core_and_cpu_wheels, test_pip_wheels]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-core
+      url: https://pypi.org/p/pymomentum-core
+    permissions:
+      id-token: write  # IMPORTANT: mandatory for trusted publishing
+    # Only publish on tag push or manual workflow dispatch with publish=true
+    if: |
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true')
+
+    steps:
+      - name: Download core wheel artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: dist
+          pattern: wheels-core-*
+          merge-multiple: true
+
+      - name: List core distributions
+        run: ls -lh dist/
+
+      - name: Publish core to TestPyPI
+        if: |
+          github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+      - name: Publish core to PyPI
+        if: |
+          (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+          (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi != 'true')
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+
   publish_cpu:
     name: Publish pymomentum-cpu to PyPI
-    needs: [build_cpu_wheels_linux, build_cpu_wheels, test_pip_wheels]
+    needs: [publish_core, build_core_and_cpu_wheels_linux, build_core_and_cpu_wheels, test_pip_wheels]
     runs-on: ubuntu-latest
     environment:
       name: pypi-cpu
@@ -517,7 +779,7 @@ jobs:
 
     steps:
       - name: Download CPU wheel artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           pattern: wheels-cpu-*
@@ -529,7 +791,7 @@ jobs:
       - name: Publish CPU to TestPyPI
         if: |
           github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi == 'true'
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -537,11 +799,11 @@ jobs:
         if: |
           (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
           (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi != 'true')
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
 
   publish_gpu:
     name: Publish pymomentum-gpu to PyPI
-    needs: [build_gpu_wheels, build_gpu_wheels_linux, test_pip_wheels]
+    needs: [publish_core, build_gpu_wheels, build_gpu_wheels_linux, test_pip_wheels, test_gpu_wheels_with_cuda]
     runs-on: ubuntu-latest
     environment:
       name: pypi-gpu
@@ -555,7 +817,7 @@ jobs:
 
     steps:
       - name: Download GPU wheel artifacts
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           pattern: wheels-gpu-*
@@ -567,7 +829,7 @@ jobs:
       - name: Publish GPU to TestPyPI
         if: |
           github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi == 'true'
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
 
@@ -575,4 +837,4 @@ jobs:
         if: |
           (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
           (github.event_name == 'workflow_dispatch' && github.event.inputs.publish == 'true' && github.event.inputs.test_pypi != 'true')
-        uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1

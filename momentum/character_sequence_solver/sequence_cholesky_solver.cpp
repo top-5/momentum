@@ -16,16 +16,17 @@
 #include "momentum/common/checks.h"
 #include "momentum/common/exception.h"
 #include "momentum/common/log.h"
+#include "momentum/common/parallel.h"
 #include "momentum/common/profile.h"
 #include "momentum/common/progress_bar.h"
-
-#include <dispenso/parallel_for.h>
+#include "momentum/solver/jtj_accumulator.h"
 
 #include <Eigen/Cholesky>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <span>
@@ -147,6 +148,11 @@ class NormalEquationBlock {
     return rhs_;
   }
 
+  MatrixType takeBlockBand() {
+    MT_CHECK(hasBlockBand());
+    return std::move(blockBand_);
+  }
+
   auto blockBandBlock(Eigen::Index iBlock, Eigen::Index jBlock) {
     MT_CHECK(hasBlockBand());
     MT_CHECK(iBlock >= jBlock);
@@ -181,11 +187,17 @@ class NormalEquationBlock {
       const Eigen::MatrixBase<JacobianDerived>& jacobian,
       Eigen::Index nBandColumns,
       const Eigen::MatrixBase<ResidualDerived>& residual,
-      size_t targetRowsPerJtJChunk) {
+      size_t targetRowsPerJtJChunk,
+      bool useSparseJtJ) {
     MT_CHECK(jacobian.rows() == residual.rows());
     MT_CHECK(iColOffset >= iColOffset_);
     MT_CHECK(iColOffset + nBandColumns <= iColOffset_ + nBand());
     MT_CHECK(jacobian.cols() == nBandColumns + nCommon());
+
+    if (useSparseJtJ) {
+      addSparse(iColOffset, jacobian, nBandColumns, residual, targetRowsPerJtJChunk);
+      return;
+    }
 
     const Eigen::Index nCommonColumns = nCommon();
     const Eigen::Index nRows = jacobian.rows();
@@ -250,6 +262,93 @@ class NormalEquationBlock {
       }
     }
   }
+  // This is add() with useSparseJtJ. JtJAccumulatorT builds the local J^T J of all rows and skips
+  // the zero entries. Then one pass adds it to the band, the common part and the right side.
+  template <typename JacobianDerived, typename ResidualDerived>
+  void addSparse(
+      Eigen::Index iColOffset,
+      const Eigen::MatrixBase<JacobianDerived>& jacobian,
+      Eigen::Index nBandColumns,
+      const Eigen::MatrixBase<ResidualDerived>& residual,
+      size_t targetRowsPerJtJChunk) {
+    using InputScalar = typename JacobianDerived::Scalar;
+    static_assert(std::is_same_v<InputScalar, typename ResidualDerived::Scalar>);
+
+    const Eigen::Index nCommonColumns = nCommon();
+    const Eigen::Index nColumns = nBandColumns + nCommonColumns;
+    const Eigen::Index nRows = jacobian.rows();
+    const Eigen::Index rowChunkSize = static_cast<Eigen::Index>(
+        std::max<size_t>(1, std::min<size_t>(targetRowsPerJtJChunk, nRows)));
+    const Eigen::Index localBandOffset = iColOffset - iColOffset_;
+
+    // This holds the lower triangle of the local J^T J.
+    localHessian_.setZero(nColumns, nColumns);
+    localRhs_.setZero(nColumns);
+    for (Eigen::Index rowStart = 0; rowStart < nRows; rowStart += rowChunkSize) {
+      const Eigen::Index rowsCur = std::min(rowChunkSize, nRows - rowStart);
+      const auto jacobianRows = jacobian.derived().middleRows(rowStart, rowsCur);
+      const auto residualRows = residual.derived().segment(rowStart, rowsCur);
+      if constexpr (std::is_same_v<InputScalar, T>) {
+        jtjAccumulator_.accumulate(jacobianRows, residualRows, localHessian_, localRhs_);
+      } else {
+        static_assert(std::is_same_v<InputScalar, float>);
+        jtjAccumulator_.accumulateFromFloat(jacobianRows, residualRows, localHessian_, localRhs_);
+      }
+    }
+
+    // Symmetric entry (i, j) of the local J^T J.
+    const auto localEntry = [&](Eigen::Index i, Eigen::Index j) {
+      return i >= j ? localHessian_(i, j) : localHessian_(j, i);
+    };
+
+    rhs_.segment(localBandOffset, nBandColumns).noalias() += localRhs_.head(nBandColumns);
+    if (nCommonColumns > 0) {
+      rhs_.tail(nCommonColumns).noalias() += localRhs_.tail(nCommonColumns);
+      common_.middleRows(localBandOffset, nBandColumns).noalias() +=
+          localHessian_.bottomLeftCorner(nCommonColumns, nBandColumns).transpose();
+      auto commonCommon = common_.bottomRows(nCommonColumns);
+      for (Eigen::Index j = 0; j < nCommonColumns; ++j) {
+        for (Eigen::Index i = 0; i < nCommonColumns; ++i) {
+          commonCommon(i, j) += localEntry(nBandColumns + i, nBandColumns + j);
+        }
+      }
+    }
+
+    if (hasBlockBand() && localBandOffset % blockSize_ == 0 && nBandColumns % blockSize_ == 0) {
+      const Eigen::Index blockOffset = localBandOffset / blockSize_;
+      const Eigen::Index nBlocks = nBandColumns / blockSize_;
+      for (Eigen::Index iBlock = 0; iBlock < nBlocks; ++iBlock) {
+        for (Eigen::Index jBlock = 0; jBlock <= iBlock; ++jBlock) {
+          const Eigen::Index iGlobalBlock = blockOffset + iBlock;
+          const Eigen::Index jGlobalBlock = blockOffset + jBlock;
+          if (iGlobalBlock - jGlobalBlock >= blockBandwidth_) {
+            continue;
+          }
+          auto block = blockBandBlock(iGlobalBlock, jGlobalBlock);
+          for (Eigen::Index j = 0; j < blockSize_; ++j) {
+            for (Eigen::Index i = 0; i < blockSize_; ++i) {
+              const Eigen::Index iGlobal = iGlobalBlock * blockSize_ + i;
+              const Eigen::Index jGlobal = jGlobalBlock * blockSize_ + j;
+              if (std::abs(iGlobal - jGlobal) < bandwidth_) {
+                block(i, j) += localEntry(iBlock * blockSize_ + i, jBlock * blockSize_ + j);
+              }
+            }
+          }
+        }
+      }
+    } else {
+      for (Eigen::Index iBand = 0; iBand < nBandColumns; ++iBand) {
+        const Eigen::Index iLocal = localBandOffset + iBand;
+        for (Eigen::Index jBand = iBand; jBand < nBandColumns; ++jBand) {
+          const Eigen::Index jLocal = localBandOffset + jBand;
+          if (jLocal - iLocal >= bandwidth()) {
+            continue;
+          }
+          bandEntry(iLocal, jLocal) += localHessian_(jBand, iBand);
+        }
+      }
+    }
+  }
 
   void mergeBlock(const NormalEquationBlock& rhs) {
     MT_CHECK(nCommon() == rhs.nCommon());
@@ -293,6 +392,11 @@ class NormalEquationBlock {
   MatrixType blockBand_;
   MatrixType common_;
   VectorType rhs_;
+
+  // Scratch for add(), kept to avoid allocating per call.
+  JtJAccumulatorT<T> jtjAccumulator_;
+  MatrixType localHessian_;
+  VectorType localRhs_;
 };
 
 template <typename T>
@@ -492,7 +596,8 @@ AccumulationResult<T, NormalEquationScalar> processChunk(
     size_t chunkStart,
     size_t chunkEnd,
     size_t bandwidthFrames,
-    size_t targetRowsPerJtJChunk) {
+    size_t targetRowsPerJtJChunk,
+    bool useSparseJtJ) {
   const Eigen::Index perFrameParams = fn->getPerFrameParameterIndices().size();
   const Eigen::Index storageBlockSize = std::max<Eigen::Index>(1, perFrameParams);
   const Eigen::Index nCommon = fn->getUniversalParameterIndices().size();
@@ -521,7 +626,8 @@ AccumulationResult<T, NormalEquationScalar> processChunk(
           jacRes.jacobian,
           jacRes.nBandColumns,
           jacRes.residual.topRows(jacRes.usedRows),
-          targetRowsPerJtJChunk);
+          targetRowsPerJtJChunk,
+          useSparseJtJ);
     }
   }
 
@@ -537,7 +643,8 @@ AccumulationResult<T, NormalEquationScalar> processChunk(
             jacRes.jacobian,
             jacRes.nBandColumns,
             jacRes.residual.topRows(jacRes.usedRows),
-            targetRowsPerJtJChunk);
+            targetRowsPerJtJChunk,
+            useSparseJtJ);
       }
     }
   }
@@ -551,7 +658,8 @@ AccumulationResult<T, NormalEquationScalar> processBoundarySequenceFrame(
     size_t iFrame,
     size_t bandwidthFrames,
     size_t chunkEnd,
-    size_t targetRowsPerJtJChunk) {
+    size_t targetRowsPerJtJChunk,
+    bool useSparseJtJ) {
   const Eigen::Index perFrameParams = fn->getPerFrameParameterIndices().size();
   const Eigen::Index storageBlockSize = std::max<Eigen::Index>(1, perFrameParams);
   const Eigen::Index nCommon = fn->getUniversalParameterIndices().size();
@@ -572,7 +680,8 @@ AccumulationResult<T, NormalEquationScalar> processBoundarySequenceFrame(
         jacRes.jacobian,
         jacRes.nBandColumns,
         jacRes.residual.topRows(jacRes.usedRows),
-        targetRowsPerJtJChunk);
+        targetRowsPerJtJChunk,
+        useSparseJtJ);
   }
 
   return {
@@ -723,43 +832,18 @@ Eigen::Matrix<T, Eigen::Dynamic, 1> solveCommonNormalEquationsOnly(
 using BlockFactorScalar = double;
 using BlockFactorMatrixType = Eigen::Matrix<BlockFactorScalar, Eigen::Dynamic, Eigen::Dynamic>;
 using BlockFactorVectorType = Eigen::Matrix<BlockFactorScalar, Eigen::Dynamic, 1>;
-
-template <typename T>
-BlockFactorMatrixType getBlockNormalEquation(
-    const NormalEquationBlock<T>& hessian,
-    Eigen::Index blockSize,
-    Eigen::Index iBlock,
-    Eigen::Index jBlock) {
-  if (hessian.hasBlockBand()) {
-    return hessian.blockBandBlock(iBlock, jBlock).template cast<BlockFactorScalar>();
-  }
-
-  BlockFactorMatrixType result = BlockFactorMatrixType::Zero(blockSize, blockSize);
-  const Eigen::Index iOffset = iBlock * blockSize;
-  const Eigen::Index jOffset = jBlock * blockSize;
-  for (Eigen::Index i = 0; i < blockSize; ++i) {
-    for (Eigen::Index j = 0; j < blockSize; ++j) {
-      const Eigen::Index iGlobal = iOffset + i;
-      const Eigen::Index jGlobal = jOffset + j;
-      if (iGlobal <= jGlobal) {
-        if (jGlobal - iGlobal < hessian.bandwidth()) {
-          result(i, j) = hessian.bandEntry(iGlobal, jGlobal);
-        }
-      } else if (iGlobal - jGlobal < hessian.bandwidth()) {
-        result(i, j) = hessian.bandEntry(jGlobal, iGlobal);
-      }
-    }
-  }
-  return result;
-}
+using BlockFactorRefType = Eigen::Ref<BlockFactorMatrixType>;
+using BlockDiagonalLdlt = Eigen::LDLT<BlockFactorRefType>;
 
 struct BlockLdltFactors {
   Eigen::Index blockSize = 0;
   Eigen::Index nBlocks = 0;
   Eigen::Index bandwidthBlocks = 0;
   BlockFactorMatrixType lowerFactors;
+  // The block-tridiagonal fast path never needs the unfactored diagonal blocks after their
+  // LDLT decompositions have been computed.  Wider bands use them when updating later blocks.
   BlockFactorMatrixType diagonalFactors;
-  std::vector<Eigen::LDLT<BlockFactorMatrixType>> diagonalLdltFactors;
+  std::deque<BlockDiagonalLdlt> diagonalLdltFactors;
 
   auto lowerFactor(Eigen::Index iBlock, Eigen::Index jBlock) {
     MT_CHECK(iBlock >= jBlock);
@@ -781,55 +865,78 @@ struct BlockLdltFactors {
 };
 
 template <typename T>
-BlockLdltFactors factorBlockNormalEquations(
-    const NormalEquationBlock<T>& hessian,
+std::unique_ptr<BlockLdltFactors> factorBlockNormalEquations(
+    NormalEquationBlock<T>& hessian,
     Eigen::Index blockSize) {
   const Eigen::Index nBand = hessian.nBand();
   const Eigen::Index nBlocks = nBand / blockSize;
   const Eigen::Index bandwidthBlocks = hessian.blockBandwidth();
-  BlockLdltFactors factors{
-      .blockSize = blockSize,
-      .nBlocks = nBlocks,
-      .bandwidthBlocks = bandwidthBlocks,
-      .lowerFactors = BlockFactorMatrixType::Zero(nBlocks * blockSize, bandwidthBlocks * blockSize),
-      .diagonalFactors = BlockFactorMatrixType::Zero(nBand, blockSize),
-      .diagonalLdltFactors = std::vector<Eigen::LDLT<BlockFactorMatrixType>>(nBlocks)};
+
+  // The normal-equation band and the lower factor have the same packed layout. Consume the
+  // former so both full matrices are not resident throughout factorization.
+  BlockFactorMatrixType lowerFactors;
+  if constexpr (std::is_same_v<T, BlockFactorScalar>) {
+    lowerFactors = hessian.takeBlockBand();
+  } else {
+    const auto packedBand = hessian.takeBlockBand();
+    lowerFactors = packedBand.template cast<BlockFactorScalar>();
+  }
+
+  auto factors = std::make_unique<BlockLdltFactors>();
+  factors->blockSize = blockSize;
+  factors->nBlocks = nBlocks;
+  factors->bandwidthBlocks = bandwidthBlocks;
+  factors->lowerFactors = std::move(lowerFactors);
+  factors->diagonalFactors =
+      bandwidthBlocks > 2 ? BlockFactorMatrixType::Zero(nBand, blockSize) : BlockFactorMatrixType();
+
+  BlockFactorMatrixType previousDiagonalUpdate;
+  if (bandwidthBlocks == 2) {
+    previousDiagonalUpdate = BlockFactorMatrixType::Zero(blockSize, blockSize);
+  }
 
   for (Eigen::Index iBlock = 0; iBlock < nBlocks; ++iBlock) {
-    auto diagonal = getBlockNormalEquation(hessian, blockSize, iBlock, iBlock);
+    BlockFactorMatrixType diagonal = factors->lowerFactor(iBlock, iBlock);
     const Eigen::Index kStart = std::max<Eigen::Index>(0, iBlock - bandwidthBlocks + 1);
     if (bandwidthBlocks == 2 && iBlock > 0) {
       // For block-tridiagonal systems, L_ik * D_k * L_ik^T is equivalent to
-      // L_ik * A_ik^T and saves one dense block multiply per frame.
-      diagonal.noalias() -= factors.lowerFactor(iBlock, iBlock - 1) *
-          getBlockNormalEquation(hessian, blockSize, iBlock, iBlock - 1).transpose();
+      // L_ik * A_ik^T. Carry that update forward because A_ik shares storage with L_ik.
+      diagonal -= previousDiagonalUpdate;
     } else {
       for (Eigen::Index kBlock = kStart; kBlock < iBlock; ++kBlock) {
-        const auto& lik = factors.lowerFactor(iBlock, kBlock);
-        diagonal.noalias() -= lik * factors.diagonalFactor(kBlock) * lik.transpose();
+        const auto& lik = factors->lowerFactor(iBlock, kBlock);
+        diagonal.noalias() -= lik * factors->diagonalFactor(kBlock) * lik.transpose();
       }
     }
 
-    factors.diagonalLdltFactors.at(static_cast<size_t>(iBlock)).compute(diagonal);
-    if (factors.diagonalLdltFactors.at(static_cast<size_t>(iBlock)).info() != Eigen::Success) {
+    if (bandwidthBlocks > 2) {
+      factors->diagonalFactor(iBlock) = diagonal;
+    }
+    auto diagonalBlock = factors->lowerFactor(iBlock, iBlock);
+    diagonalBlock = diagonal;
+    factors->diagonalLdltFactors.emplace_back(diagonalBlock);
+    const auto& diagonalLdlt = factors->diagonalLdltFactors.back();
+    if (diagonalLdlt.info() != Eigen::Success) {
       MT_THROW("Block banded LDLT factorization failed at block {}", iBlock);
     }
-    factors.diagonalFactor(iBlock) = diagonal;
-    factors.lowerFactor(iBlock, iBlock).setIdentity();
 
     const Eigen::Index jEnd = std::min(nBlocks, iBlock + bandwidthBlocks);
     for (Eigen::Index jBlock = iBlock + 1; jBlock < jEnd; ++jBlock) {
-      auto value = getBlockNormalEquation(hessian, blockSize, jBlock, iBlock);
+      BlockFactorMatrixType value = factors->lowerFactor(jBlock, iBlock);
       const auto kStartCur = std::max<Eigen::Index>({0, jBlock - bandwidthBlocks + 1, kStart});
       for (Eigen::Index kBlock = kStartCur; kBlock < iBlock; ++kBlock) {
-        value.noalias() -= factors.lowerFactor(jBlock, kBlock) * factors.diagonalFactor(kBlock) *
-            factors.lowerFactor(iBlock, kBlock).transpose();
+        value.noalias() -= factors->lowerFactor(jBlock, kBlock) * factors->diagonalFactor(kBlock) *
+            factors->lowerFactor(iBlock, kBlock).transpose();
       }
 
-      factors.lowerFactor(jBlock, iBlock) =
-          factors.diagonalLdltFactors.at(static_cast<size_t>(iBlock))
+      const BlockFactorMatrixType lowerFactor =
+          factors->diagonalLdltFactors.at(static_cast<size_t>(iBlock))
               .solve(value.transpose())
               .transpose();
+      if (bandwidthBlocks == 2) {
+        previousDiagonalUpdate.noalias() = lowerFactor * value.transpose();
+      }
+      factors->lowerFactor(jBlock, iBlock) = lowerFactor;
     }
   }
 
@@ -919,14 +1026,14 @@ BlockFactorVectorType solveBlockBandVariables(
 
 template <typename T>
 Eigen::Matrix<T, Eigen::Dynamic, 1> solveNormalEquationsBlock(
-    const NormalEquationBlock<T>& hessian,
+    NormalEquationBlock<T>& hessian,
     Eigen::Index blockSize) {
   const Eigen::Index nBand = hessian.nBand();
   const Eigen::Index nCommon = hessian.nCommon();
   MT_CHECK(blockSize > 0);
   MT_CHECK(nBand % blockSize == 0);
 
-  const BlockLdltFactors factors = factorBlockNormalEquations(hessian, blockSize);
+  const auto factors = factorBlockNormalEquations(hessian, blockSize);
 
   BlockFactorVectorType zBand = hessian.rhs().head(nBand).template cast<BlockFactorScalar>();
   BlockFactorMatrixType e = BlockFactorMatrixType::Zero(nBand, nCommon);
@@ -934,13 +1041,13 @@ Eigen::Matrix<T, Eigen::Dynamic, 1> solveNormalEquationsBlock(
     e = hessian.common().topRows(nBand).template cast<BlockFactorScalar>();
   }
 
-  applyBlockForwardSubstitution(factors, zBand, e);
+  applyBlockForwardSubstitution(*factors, zBand, e);
 
   BlockFactorVectorType result = BlockFactorVectorType::Zero(nBand + nCommon);
   if (nCommon > 0) {
     BlockFactorMatrixType dInvE = e;
     BlockFactorVectorType dInvZ = zBand;
-    applyBlockDiagonalInverse(factors, dInvZ, dInvE);
+    applyBlockDiagonalInverse(*factors, dInvZ, dInvE);
     result.tail(nCommon) = solveCommonBlock(hessian, e, dInvE, dInvZ);
   }
 
@@ -948,16 +1055,14 @@ Eigen::Matrix<T, Eigen::Dynamic, 1> solveNormalEquationsBlock(
   if (nCommon > 0) {
     bandRhs.noalias() -= e * result.tail(nCommon);
   }
-  result.head(nBand) = solveBlockBandVariables(factors, bandRhs);
+  result.head(nBand) = solveBlockBandVariables(*factors, bandRhs);
 
   return result.template cast<T>();
 }
 
 template <typename T>
-Eigen::Matrix<T, Eigen::Dynamic, 1> solveNormalEquations(
-    const NormalEquationBlock<T>& hessian,
-    Eigen::Index blockSize,
-    bool useBlockLdlt) {
+Eigen::Matrix<T, Eigen::Dynamic, 1>
+solveNormalEquations(NormalEquationBlock<T>& hessian, Eigen::Index blockSize, bool useBlockLdlt) {
   if (!useBlockLdlt || hessian.nBand() == 0 || blockSize <= 1 || hessian.nBand() % blockSize != 0 ||
       hessian.bandwidth() % blockSize != 0 || !hessian.hasBlockBand()) {
     return solveNormalEquationsScalarLdlt(hessian);
@@ -976,6 +1081,7 @@ SequenceCholeskySolverT<T>::SequenceCholeskySolverT(
   chunkSize_ = SequenceCholeskySolverOptions().chunkSize;
   targetRowsPerJtJChunk_ = SequenceCholeskySolverOptions().targetRowsPerJtJChunk;
   useBlockLdlt_ = SequenceCholeskySolverOptions().useBlockLdlt;
+  useSparseJtJ_ = SequenceCholeskySolverOptions().useSparseJtJ;
 
   setOptions(options);
 }
@@ -993,6 +1099,7 @@ void SequenceCholeskySolverT<T>::setOptions(const SolverOptions& options) {
     chunkSize_ = std::max<size_t>(1, derivedOptions->chunkSize);
     targetRowsPerJtJChunk_ = std::max<size_t>(1, derivedOptions->targetRowsPerJtJChunk);
     useBlockLdlt_ = derivedOptions->useBlockLdlt;
+    useSparseJtJ_ = derivedOptions->useSparseJtJ;
     useDoublePrecisionNormalEquations_ = derivedOptions->useDoublePrecisionNormalEquations;
   }
 }
@@ -1047,23 +1154,6 @@ void SequenceCholeskySolverT<T>::doIterationWithNormalEquationScalar() {
 
   const size_t chunkSize = std::max<size_t>(1, chunkSize_);
   const size_t nChunks = (fn.getNumFrames() + chunkSize - 1) / chunkSize;
-  std::vector<AccumulationResult<T, NormalEquationScalar>> chunkResults(nChunks);
-
-  if (this->multithreaded_) {
-    dispenso::parallel_for(size_t(0), nChunks, [&](size_t iChunk) {
-      const size_t chunkStart = iChunk * chunkSize;
-      const size_t chunkEnd = std::min(fn.getNumFrames(), chunkStart + chunkSize);
-      chunkResults[iChunk] = processChunk<T, NormalEquationScalar>(
-          &fn, chunkStart, chunkEnd, this->bandwidth_, targetRowsPerJtJChunk_);
-    });
-  } else {
-    for (size_t iChunk = 0; iChunk < nChunks; ++iChunk) {
-      const size_t chunkStart = iChunk * chunkSize;
-      const size_t chunkEnd = std::min(fn.getNumFrames(), chunkStart + chunkSize);
-      chunkResults[iChunk] = processChunk<T, NormalEquationScalar>(
-          &fn, chunkStart, chunkEnd, this->bandwidth_, targetRowsPerJtJChunk_);
-    }
-  }
 
   std::unique_ptr<ProgressBar> progress;
   if (this->progressBar_) {
@@ -1073,11 +1163,48 @@ void SequenceCholeskySolverT<T>::doIterationWithNormalEquationScalar() {
   }
 
   this->error_ = 0;
-  for (auto& result : chunkResults) {
+  const auto mergeChunkResult = [&](AccumulationResult<T, NormalEquationScalar>& result) {
     globalHessian.mergeBlock(*result.normalEquations);
     this->error_ += result.error;
     if (progress) {
       progress->increment(result.nFunctions);
+    }
+    result.normalEquations.reset();
+  };
+
+#if defined(MOMENTUM_SINGLE_THREADED)
+  MT_LOGW_ONCE_IF(
+      this->multithreaded_,
+      "Ignoring the multithreaded sequence solver option: Momentum is built with "
+      "MOMENTUM_SINGLE_THREADED.");
+#else
+  if (this->multithreaded_) {
+    const auto workerCount = parallelWorkerCount();
+    const size_t chunksPerBatch =
+        std::min(nChunks, workerCount > 0 ? static_cast<size_t>(workerCount + 1) : size_t(1));
+    std::vector<AccumulationResult<T, NormalEquationScalar>> chunkResults(chunksPerBatch);
+    for (size_t batchStart = 0; batchStart < nChunks; batchStart += chunksPerBatch) {
+      const size_t batchSize = std::min(chunksPerBatch, nChunks - batchStart);
+      parallelFor(size_t(0), batchSize, [&](size_t iResult) {
+        const size_t iChunk = batchStart + iResult;
+        const size_t chunkStart = iChunk * chunkSize;
+        const size_t chunkEnd = std::min(fn.getNumFrames(), chunkStart + chunkSize);
+        chunkResults[iResult] = processChunk<T, NormalEquationScalar>(
+            &fn, chunkStart, chunkEnd, this->bandwidth_, targetRowsPerJtJChunk_, useSparseJtJ_);
+      });
+      for (size_t iResult = 0; iResult < batchSize; ++iResult) {
+        mergeChunkResult(chunkResults[iResult]);
+      }
+    }
+  } else
+#endif
+  {
+    for (size_t iChunk = 0; iChunk < nChunks; ++iChunk) {
+      const size_t chunkStart = iChunk * chunkSize;
+      const size_t chunkEnd = std::min(fn.getNumFrames(), chunkStart + chunkSize);
+      auto result = processChunk<T, NormalEquationScalar>(
+          &fn, chunkStart, chunkEnd, this->bandwidth_, targetRowsPerJtJChunk_, useSparseJtJ_);
+      mergeChunkResult(result);
     }
   }
 
@@ -1093,7 +1220,7 @@ void SequenceCholeskySolverT<T>::doIterationWithNormalEquationScalar() {
       }
       for (size_t iFrame = boundaryStart; iFrame < chunkEnd; ++iFrame) {
         auto result = processBoundarySequenceFrame<T, NormalEquationScalar>(
-            &fn, iFrame, this->bandwidth_, chunkEnd, targetRowsPerJtJChunk_);
+            &fn, iFrame, this->bandwidth_, chunkEnd, targetRowsPerJtJChunk_, useSparseJtJ_);
         globalHessian.mergeBlock(*result.normalEquations);
         this->error_ += result.error;
         if (progress) {

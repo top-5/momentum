@@ -9,10 +9,15 @@
 
 #include "momentum/character/character.h"
 #include "momentum/common/exception.h"
-#include "momentum/io/fbx/openfbx_loader.h"
+#include "momentum/common/log.h"
+#include "momentum/io/fbx/ufbx_loader.h"
+
+#include <algorithm>
+#include <numeric>
 
 #ifdef MOMENTUM_WITH_FBX_SDK
-#include "momentum/character/character_state.h"
+#include "momentum/character/skeleton_state.h"
+#include "momentum/io/fbx/fbx_builder.h"
 #include "momentum/io/fbx/fbx_io_internal.h"
 #include "momentum/io/fbx/fbx_memory_stream.h"
 #include "momentum/io/skeleton/locator_io.h"
@@ -25,162 +30,13 @@
 
 namespace momentum {
 
-#ifdef MOMENTUM_WITH_FBX_SDK
-
-namespace {
-
-using namespace fbx_internal; // NOLINT(google-build-using-namespace)
-
-void saveFbxCommon(
-    const filesystem::path& filename,
-    const Character& character,
-    const MatrixXf& jointValues,
-    const double framerate,
-    const bool saveMesh,
-    const bool skipActiveJointParamCheck,
-    const FbxCoordSystemInfo& coordSystemInfo,
-    Permissive permissive,
-    std::span<const std::vector<Marker>> markerSequence,
-    std::string_view fbxNamespace,
-    const MatrixXf& poses) {
-  // ---------------------------------------------
-  // initialize FBX SDK and prepare for export
-  // ---------------------------------------------
-  auto* manager = ::fbxsdk::FbxManager::Create();
-  auto* ios = ::fbxsdk::FbxIOSettings::Create(manager, IOSROOT);
-  manager->SetIOSettings(ios);
-
-  // Create an exporter.
-  ::fbxsdk::FbxExporter* lExporter = ::fbxsdk::FbxExporter::Create(manager, "");
-
-  // Declare the path and filename of the file containing the scene.
-  // In this case, we are assuming the file is in the same directory as the executable.
-  // Going through string() because on windows, wchar_t (native filesystem path) are different from
-  // char https://en.cppreference.com/w/cpp/language/types This avoids a build error on windows
-  // only.
-  std::string sFilename = filename.string();
-  const char* lFilename = sFilename.c_str();
-
-  // Initialize the exporter.
-  bool lExportStatus = lExporter->Initialize(lFilename, -1, manager->GetIOSettings());
-
-  MT_THROW_IF(
-      !lExportStatus,
-      "Unable to initialize fbx exporter {}",
-      lExporter->GetStatus().GetErrorString());
-
-  // Normalize namespace: ensure it ends with ':' if not empty
-  std::string namespacePrefix(fbxNamespace);
-  if (!namespacePrefix.empty() && namespacePrefix.back() != ':') {
-    namespacePrefix += ":";
-  }
-
-  // ---------------------------------------------
-  // create the scene
-  // ---------------------------------------------
-  ::fbxsdk::FbxScene* scene = ::fbxsdk::FbxScene::Create(manager, "momentum_scene");
-  ::fbxsdk::FbxNode* root = scene->GetRootNode();
-  MT_THROW_IF(root == nullptr, "Unable to get root node from FBX scene");
-
-  // set the coordinate system
-  ::fbxsdk::FbxAxisSystem axis = toFbx(coordSystemInfo);
-  axis.ConvertScene(scene);
-
-  // Create skeleton hierarchy
-  auto skeletonResult = createSkeletonNodes(character, scene);
-  addMetaData(skeletonResult.rootNode, character);
-  createLocatorNodes(character, scene, skeletonResult.nodes);
-  createCollisionGeometryNodes(character, scene, skeletonResult.nodes);
-
-  // Create mesh with blend shapes
-  MeshBlendShapeResult meshResult;
-  if (saveMesh && character.mesh != nullptr) {
-    meshResult = createMeshNode(character, scene, root, skeletonResult.jointToNodeMap, permissive);
-  }
-
-  // Add skeleton to scene root
-  if (!skeletonResult.nodes.empty()) {
-    root->AddChild(skeletonResult.rootNode);
-  }
-
-  // ---------------------------------------------
-  // create animation curves if we have motion
-  // ---------------------------------------------
-  if (jointValues.cols() != 0) {
-    if (jointValues.rows() == character.parameterTransform.numJointParameters()) {
-      createAnimationCurves(
-          character,
-          scene,
-          skeletonResult.nodes,
-          jointValues,
-          framerate,
-          skipActiveJointParamCheck);
-    } else {
-      MT_LOGE(
-          "Rows of joint values {} do not match joint parameter dimension {} so not saving any motion.",
-          jointValues.rows(),
-          character.parameterTransform.numJointParameters());
-    }
-  }
-
-  // ---------------------------------------------
-  // create marker nodes and animation
-  // ---------------------------------------------
-  if (!markerSequence.empty()) {
-    createMarkerNodes(scene, markerSequence, framerate);
-  }
-
-  // ---------------------------------------------
-  // create blend shape animation curves
-  // Auto-detect blend shapes from model parameters
-  // ---------------------------------------------
-  if (saveMesh) {
-    const MatrixXf blendShapeWeights = extractBlendShapeWeights(character, poses);
-    if (blendShapeWeights.cols() > 0 && !meshResult.blendShapeChannels.empty()) {
-      createBlendShapeAnimationCurves(
-          scene, meshResult.blendShapeChannels, blendShapeWeights, framerate);
-    }
-    const MatrixXf faceExpressionWeights = extractFaceExpressionWeights(character, poses);
-    if (faceExpressionWeights.cols() > 0 && !meshResult.faceExprChannels.empty()) {
-      createBlendShapeAnimationCurves(
-          scene, meshResult.faceExprChannels, faceExpressionWeights, framerate);
-    }
-  }
-
-  // ---------------------------------------------
-  // apply namespace prefix to all nodes
-  // ---------------------------------------------
-  if (!namespacePrefix.empty()) {
-    prependNamespaceToAllNodes(scene->GetRootNode(), namespacePrefix);
-  }
-
-  // ---------------------------------------------
-  // close the fbx exporter
-  // ---------------------------------------------
-
-  // finally export the scene
-  lExporter->Export(scene);
-  lExporter->Destroy();
-
-  // destroy the scene and the manager
-  if (scene != nullptr) {
-    scene->Destroy();
-  }
-  manager->Destroy();
-}
-
-} // namespace
-
-#endif // MOMENTUM_WITH_FBX_SDK
-
 Character loadFbxCharacter(
     const filesystem::path& inputPath,
     KeepLocators keepLocators,
     Permissive permissive,
     LoadBlendShapes loadBlendShapes,
     bool stripNamespaces) {
-  return loadOpenFbxCharacter(
-      inputPath, keepLocators, permissive, loadBlendShapes, stripNamespaces);
+  return loadUfbxCharacter(inputPath, keepLocators, permissive, loadBlendShapes, stripNamespaces);
 }
 
 Character loadFbxCharacter(
@@ -189,7 +45,46 @@ Character loadFbxCharacter(
     Permissive permissive,
     LoadBlendShapes loadBlendShapes,
     bool stripNamespaces) {
-  return loadOpenFbxCharacter(
+  return loadUfbxCharacter(inputSpan, keepLocators, permissive, loadBlendShapes, stripNamespaces);
+}
+
+std::vector<Character> loadFbxCharacters(
+    const filesystem::path& inputPath,
+    KeepLocators keepLocators,
+    Permissive permissive,
+    LoadBlendShapes loadBlendShapes,
+    bool stripNamespaces) {
+  return loadUfbxCharacters(inputPath, keepLocators, permissive, loadBlendShapes, stripNamespaces);
+}
+
+std::vector<Character> loadFbxCharacters(
+    std::span<const std::byte> inputSpan,
+    KeepLocators keepLocators,
+    Permissive permissive,
+    LoadBlendShapes loadBlendShapes,
+    bool stripNamespaces) {
+  return loadUfbxCharacters(inputSpan, keepLocators, permissive, loadBlendShapes, stripNamespaces);
+}
+
+std::tuple<std::vector<std::pair<Character, std::vector<MatrixXf>>>, float>
+loadFbxCharactersWithMotion(
+    const filesystem::path& inputPath,
+    KeepLocators keepLocators,
+    Permissive permissive,
+    LoadBlendShapes loadBlendShapes,
+    bool stripNamespaces) {
+  return loadUfbxCharactersWithMotion(
+      inputPath, keepLocators, permissive, loadBlendShapes, stripNamespaces);
+}
+
+std::tuple<std::vector<std::pair<Character, std::vector<MatrixXf>>>, float>
+loadFbxCharactersWithMotion(
+    std::span<const std::byte> inputSpan,
+    KeepLocators keepLocators,
+    Permissive permissive,
+    LoadBlendShapes loadBlendShapes,
+    bool stripNamespaces) {
+  return loadUfbxCharactersWithMotion(
       inputSpan, keepLocators, permissive, loadBlendShapes, stripNamespaces);
 }
 
@@ -199,7 +94,7 @@ std::tuple<Character, std::vector<MatrixXf>, float> loadFbxCharacterWithMotion(
     Permissive permissive,
     LoadBlendShapes loadBlendShapes,
     bool stripNamespaces) {
-  return loadOpenFbxCharacterWithMotion(
+  return loadUfbxCharacterWithMotion(
       inputPath, keepLocators, permissive, loadBlendShapes, stripNamespaces);
 }
 
@@ -209,16 +104,65 @@ std::tuple<Character, std::vector<MatrixXf>, float> loadFbxCharacterWithMotion(
     Permissive permissive,
     LoadBlendShapes loadBlendShapes,
     bool stripNamespaces) {
-  return loadOpenFbxCharacterWithMotion(
+  return loadUfbxCharacterWithMotion(
       inputSpan, keepLocators, permissive, loadBlendShapes, stripNamespaces);
 }
 
 MarkerSequence loadFbxMarkerSequence(const filesystem::path& filename, bool stripNamespaces) {
-  return loadOpenFbxMarkerSequence(filename, stripNamespaces);
+  return loadUfbxMarkerSequence(filename, stripNamespaces);
 }
 
 MarkerSequence loadFbxMarkerSequence(std::span<const std::byte> inputSpan, bool stripNamespaces) {
-  return loadOpenFbxMarkerSequence(inputSpan, stripNamespaces);
+  return loadUfbxMarkerSequence(inputSpan, stripNamespaces);
+}
+
+std::vector<MatrixXf> joinTakesOnSharedTimeline(
+    std::span<const std::vector<MatrixXf>> takesPerCharacter) {
+  std::vector<Eigen::Index> takeLengths;
+  for (const auto& takes : takesPerCharacter) {
+    takeLengths.resize(std::max(takeLengths.size(), takes.size()), 0);
+    auto length = takeLengths.begin();
+    for (const MatrixXf& take : takes) {
+      *length = std::max(*length, take.cols());
+      ++length;
+    }
+  }
+  const Eigen::Index numFrames =
+      std::accumulate(takeLengths.begin(), takeLengths.end(), Eigen::Index{0});
+
+  std::vector<MatrixXf> joined;
+  joined.reserve(takesPerCharacter.size());
+  for (const auto& takes : takesPerCharacter) {
+    const auto animated =
+        std::ranges::find_if(takes, [](const MatrixXf& take) { return take.cols() > 0; });
+    if (animated == takes.end()) {
+      joined.emplace_back();
+      continue;
+    }
+    VectorXf pose = VectorXf::Zero(animated->rows());
+    MatrixXf motion(pose.size(), numFrames);
+    Eigen::Index frame = 0;
+    auto take = takes.begin();
+    for (const Eigen::Index length : takeLengths) {
+      const Eigen::Index takeFrames = take != takes.end() ? take->cols() : 0;
+      if (takeFrames > 0) {
+        MT_THROW_IF(
+            take->rows() != pose.size(),
+            "The takes of one character have {} and {} joint parameters.",
+            take->rows(),
+            pose.size());
+        motion.middleCols(frame, takeFrames) = *take;
+        pose = take->col(takeFrames - 1);
+      }
+      motion.middleCols(frame + takeFrames, length - takeFrames).colwise() = pose;
+      frame += length;
+      if (take != takes.end()) {
+        ++take;
+      }
+    }
+    joined.push_back(std::move(motion));
+  }
+  return joined;
 }
 
 #ifdef MOMENTUM_WITH_FBX_SDK
@@ -231,42 +175,11 @@ void saveFbx(
     const double framerate,
     std::span<const std::vector<Marker>> markerSequence,
     const FileSaveOptions& options) {
-  CharacterParameters params;
-  if (identity.size() == character.parameterTransform.numJointParameters()) {
-    params.offsets = identity;
-  } else {
-    params.offsets = character.parameterTransform.bindPose();
-  }
-
-  CharacterState state;
-  MatrixXf jointValues;
-  if (poses.cols() > 0) {
-    params.pose = poses.col(0);
-    state.set(params, character, false, false, false);
-
-    jointValues.resize(state.skeletonState.jointParameters.v.size(), poses.cols());
-
-    jointValues.col(0) = state.skeletonState.jointParameters.v;
-
-    for (Eigen::Index f = 1; f < poses.cols(); f++) {
-      params.pose = poses.col(f);
-      state.set(params, character, false, false, false);
-      jointValues.col(f) = state.skeletonState.jointParameters.v;
-    }
-  }
-
-  saveFbxCommon(
-      filename,
-      character,
-      jointValues,
-      framerate,
-      options.mesh,
-      false,
-      options.coordSystemInfo,
-      options.permissive,
-      markerSequence,
-      options.fbxNamespace,
-      poses);
+  FbxBuilder builder;
+  builder.addCharacter(character, options);
+  builder.addMotion(character, framerate, poses, identity);
+  builder.addMarkerSequence(framerate, markerSequence);
+  builder.save(filename);
 }
 
 void saveFbxWithJointParams(
@@ -276,18 +189,19 @@ void saveFbxWithJointParams(
     const double framerate,
     std::span<const std::vector<Marker>> markerSequence,
     const FileSaveOptions& options) {
-  saveFbxCommon(
-      filename,
-      character,
-      jointParams,
-      framerate,
-      options.mesh,
-      true,
-      options.coordSystemInfo,
-      options.permissive,
-      markerSequence,
-      options.fbxNamespace,
-      MatrixXf());
+  FbxBuilder builder;
+  builder.addCharacter(character, options);
+  if (jointParams.cols() != 0 &&
+      jointParams.rows() != character.parameterTransform.numJointParameters()) {
+    MT_LOGE(
+        "Rows of joint values {} do not match joint parameter dimension {} so not saving any motion.",
+        jointParams.rows(),
+        character.parameterTransform.numJointParameters());
+  } else {
+    builder.addMotionWithJointParams(character, framerate, jointParams);
+  }
+  builder.addMarkerSequence(framerate, markerSequence);
+  builder.save(filename);
 }
 
 void saveFbxWithSkeletonStates(
@@ -304,18 +218,11 @@ void saveFbxWithSkeletonStates(
         skeletonStateToJointParameters(skeletonStates[iFrame], character.skeleton).v;
   }
 
-  saveFbxCommon(
-      filename,
-      character,
-      jointParams,
-      framerate,
-      options.mesh,
-      true,
-      options.coordSystemInfo,
-      options.permissive,
-      markerSequence,
-      options.fbxNamespace,
-      MatrixXf());
+  FbxBuilder builder;
+  builder.addCharacter(character, options);
+  builder.addMotionWithJointParams(character, framerate, jointParams);
+  builder.addMarkerSequence(framerate, markerSequence);
+  builder.save(filename);
 }
 
 void saveFbxModel(
@@ -428,7 +335,7 @@ void saveFbx(
     std::span<const std::vector<Marker>> /* markerSequence */,
     const FileSaveOptions& /* options */) {
   MT_THROW(
-      "FBX saving is not supported in OpenFBX-only mode. FBX loading is available via OpenFBX, but saving requires the full Autodesk FBX SDK.");
+      "FBX saving is not supported in ufbx-only mode. FBX loading is available via ufbx, but saving requires the full Autodesk FBX SDK.");
 }
 
 void saveFbxWithJointParams(
@@ -439,7 +346,7 @@ void saveFbxWithJointParams(
     std::span<const std::vector<Marker>> /* markerSequence */,
     const FileSaveOptions& /* options */) {
   MT_THROW(
-      "FBX saving is not supported in OpenFBX-only mode. FBX loading is available via OpenFBX, but saving requires the full Autodesk FBX SDK.");
+      "FBX saving is not supported in ufbx-only mode. FBX loading is available via ufbx, but saving requires the full Autodesk FBX SDK.");
 }
 
 void saveFbxWithSkeletonStates(
@@ -450,7 +357,7 @@ void saveFbxWithSkeletonStates(
     std::span<const std::vector<Marker>> /* markerSequence */,
     const FileSaveOptions& /* options */) {
   MT_THROW(
-      "FBX saving is not supported in OpenFBX-only mode. FBX loading is available via OpenFBX, but saving requires the full Autodesk FBX SDK.");
+      "FBX saving is not supported in ufbx-only mode. FBX loading is available via ufbx, but saving requires the full Autodesk FBX SDK.");
 }
 
 void saveFbxModel(
@@ -458,7 +365,7 @@ void saveFbxModel(
     const Character& /* character */,
     const FileSaveOptions& /* options */) {
   MT_THROW(
-      "FBX saving is not supported in OpenFBX-only mode. FBX loading is available via OpenFBX, but saving requires the full Autodesk FBX SDK.");
+      "FBX saving is not supported in ufbx-only mode. FBX loading is available via ufbx, but saving requires the full Autodesk FBX SDK.");
 }
 
 MatrixXf loadFbxBlendShapeWeights(const filesystem::path& /* filename */) {

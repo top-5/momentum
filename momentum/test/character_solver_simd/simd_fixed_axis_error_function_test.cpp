@@ -7,6 +7,8 @@
 
 #include <gtest/gtest.h>
 
+#include <stdexcept>
+
 #include "momentum/character_solver/fixed_axis_error_function.h"
 #include "momentum/character_solver_simd/simd_fixed_axis_error_function.h"
 
@@ -22,7 +24,30 @@
 
 using namespace momentum;
 
+TEST(Momentum_ErrorFunctions, SimdFixedAxisConstraintsRejectsJointIndexOutsideSkeleton) {
+  const Character character = createTestCharacter(3);
+  const Skeleton& skeleton = character.skeleton;
+  SimdFixedAxisConstraints constraints(&skeleton);
+
+  const size_t invalidJointIndex = skeleton.joints.size();
+  ASSERT_LT(invalidJointIndex, SimdFixedAxisConstraints::kMaxJoints);
+
+  const auto addInvalidConstraint = [&]() {
+    constraints.addConstraint(invalidJointIndex, Vector3f::UnitX(), Vector3f::UnitY(), 1.0f);
+  };
+
+  // MT_CHECK aborts via XR_CHECK in XR-logger builds, but throws std::runtime_error in the
+  // non-XR backend.
+#if defined(MOMENTUM_WITH_XR_LOGGER)
+  EXPECT_DEATH_IF_SUPPORTED(
+      addInvalidConstraint(), "jointIndex < static_cast<size_t>\\(numJoints\\)");
+#else
+  EXPECT_THROW(addInvalidConstraint(), std::runtime_error);
+#endif
+}
+
 TEST(Momentum_ErrorFunctions, SimdFixedAxisFunctionIsSame) {
+  Random<>::GetSingleton().setSeed(12345);
   const bool verbose = false;
 
   const Character character = createTestCharacter();

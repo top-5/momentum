@@ -12,11 +12,11 @@
 #include <momentum/character_solver/fwd.h>
 #include <momentum/character_solver/skeleton_error_function.h>
 #include <momentum/common/aligned.h>
+#include <momentum/common/maybe_atomic.h>
 
 #include <Eigen/Core>
 
 #include <array>
-#include <atomic>
 #include <cstdint>
 
 namespace momentum {
@@ -71,7 +71,7 @@ struct SimdProjectionConstraints final {
   float* targetV;
   float* weights;
 
-  std::array<std::atomic<uint32_t>, kMaxJoints> constraintCount;
+  std::array<MaybeAtomic<uint32_t>, kMaxJoints> constraintCount;
   int numJoints;
 };
 
@@ -128,6 +128,9 @@ class SimdProjectionErrorFunction : public SkeletonErrorFunction {
   static constexpr float kProjectionWeight = 1.0f;
 
   mutable std::vector<size_t> jacobianOffset_;
+  /// Total rows of the layout in `jacobianOffset_`, including SIMD padding; set with it by
+  /// getJacobianSize().
+  mutable size_t jacobianSize_ = 0;
 
   const SimdProjectionConstraints* constraints_;
 

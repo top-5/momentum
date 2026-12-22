@@ -29,6 +29,11 @@ namespace momentum {
 /// CenterOfMassConstraintT<float> constraint;
 /// constraint.jointIndices = {0, 1, 2, 3};  // Spine joints
 /// constraint.masses = {1.0f, 2.0f, 1.5f, 1.0f};
+/// constraint.offsets = {
+///     Eigen::Vector3f::Zero(),
+///     Eigen::Vector3f(0.0f, 2.0f, 0.0f),
+///     Eigen::Vector3f(0.0f, 1.5f, 0.0f),
+///     Eigen::Vector3f::Zero()};
 /// constraint.target = Eigen::Vector3f(0, 1.0f, 0);  // Target CoM position
 /// constraint.weight = 1.0f;
 /// @endcode
@@ -40,8 +45,27 @@ struct CenterOfMassConstraintT {
   /// Mass values for each joint (must match jointIndices size)
   std::vector<T> masses;
 
+  /// Optional local center-of-mass offsets for each joint.
+  ///
+  /// If empty, all masses are treated as located at their joint origins. If present,
+  /// this must match jointIndices size and each joint-local offset is transformed by the
+  /// corresponding joint state before computing the weighted center of mass.
+  std::vector<Eigen::Vector3<T>> offsets;
+
   /// Target position for the center of mass
   Eigen::Vector3<T> target = Eigen::Vector3<T>::Zero();
+
+  /// If true, project the computed center of mass to @p projectionNormal dot x - @p projectionD = 0
+  /// before comparing it to @p target.
+  ///
+  /// The target is expected to already lie on the same projection plane.
+  bool projectToPlane = false;
+
+  /// Normal for the optional projection plane.
+  Eigen::Vector3<T> projectionNormal = Eigen::Vector3<T>::UnitY();
+
+  /// Offset for the optional projection plane in the equation normal dot x - d = 0.
+  T projectionD = T(0);
 
   /// Weight of this constraint
   T weight = T(1);
@@ -62,6 +86,9 @@ struct CenterOfMassConstraintT {
 ///
 /// The residual is:
 ///   f = CoM - target
+/// or, when projection is enabled:
+///   f = project(CoM) - target
+/// where project(x) orthogonally projects x to the configured plane.
 ///
 /// This uses SkeletonDerivativeT for efficient hierarchy walks, similar to
 /// CameraProjectionErrorFunctionT.

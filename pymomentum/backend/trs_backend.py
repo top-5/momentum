@@ -37,7 +37,6 @@ import torch as th
 from pymomentum import trs
 
 
-@th.jit.script
 def global_trs_state_from_local_trs_state_impl(
     local_state_t: th.Tensor,
     local_state_r: th.Tensor,
@@ -61,43 +60,46 @@ def global_trs_state_from_local_trs_state_impl(
     - Scale (1D): uniform scale factor [s]
 
     Forward Kinematics Formula:
-    For each joint j with parent p in the kinematic hierarchy:
+    For each joint j with parent p in the kinematic hierarchy::
+
         s_global_j = s_parent * s_local_j
         R_global_j = R_parent * R_local_j
         t_global_j = t_parent + s_parent * R_parent * t_local_j
 
     This corresponds to the similarity transformation: y = s * R * x + t
 
-    Args:
-        local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
-        local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
-        local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs that define
-            the traversal order for the kinematic tree. This ordering enables efficient
-            parallel computation while respecting parent-child dependencies.
-        save_intermediate_results: If True, saves intermediate joint states during the
-            forward pass for use in backpropagation. Set to False for inference-only
-            computations to reduce memory usage.
-        use_double_precision: If True, performs computations in float64 for improved
-            numerical stability. Recommended for deep kinematic chains to minimize
-            accumulated floating-point errors.
+    :param local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
+    :param local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
+    :param local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs that define
+        the traversal order for the kinematic tree. This ordering enables efficient
+        parallel computation while respecting parent-child dependencies.
+    :param save_intermediate_results: If True, saves intermediate joint states during the
+        forward pass for use in backpropagation. Set to False for inference-only
+        computations to reduce memory usage.
+    :param use_double_precision: If True, performs computations in float64 for improved
+        numerical stability. Recommended for deep kinematic chains to minimize
+        accumulated floating-point errors.
 
-    Returns:
-        global_state_t: Global joint translations, shape (batch_size, num_joints, 3).
-        global_state_r: Global joint rotations, shape (batch_size, num_joints, 3, 3).
-        global_state_s: Global joint scales, shape (batch_size, num_joints, 1).
-        intermediate_results: List of (t, r, s) tuples from the forward pass.
-            Required for efficient gradient computation during backpropagation.
-            Empty if save_intermediate_results=False.
+    :return: A tuple ``(global_state_t, global_state_r, global_state_s, intermediate_results)``:
 
-    Note:
-        This function is JIT-compiled for performance. The prefix multiplication approach
-        allows vectorized batch computation while maintaining kinematic chain dependencies.
+        - ``global_state_t``: Global joint translations, shape (batch_size, num_joints, 3).
+        - ``global_state_r``: Global joint rotations, shape (batch_size, num_joints, 3, 3).
+        - ``global_state_s``: Global joint scales, shape (batch_size, num_joints, 1).
+        - ``intermediate_results``: List of (t, r, s) tuples from the forward pass.
+          Required for efficient gradient computation during backpropagation.
+          Empty if save_intermediate_results=False.
+
+    .. note::
+
+        The prefix multiplication approach allows vectorized batch computation while
+        maintaining kinematic chain dependencies.
         The function is not differentiable by itself - use the wrapper function for gradients.
 
-    See Also:
-        :func:`global_trs_state_from_local_trs_state`: User-facing wrapper with autodiff
-        :func:`local_trs_state_from_joint_params`: Convert joint parameters to local states
+    .. seealso::
+
+        - :func:`global_trs_state_from_local_trs_state`: User-facing wrapper with autodiff
+        - :func:`local_trs_state_from_joint_params`: Convert joint parameters to local states
     """
     dtype = local_state_t.dtype
     with th.no_grad():
@@ -147,7 +149,6 @@ def global_trs_state_from_local_trs_state_impl(
     )
 
 
-@th.jit.script
 def global_trs_state_from_local_trs_state_no_grad(
     local_state_t: th.Tensor,
     local_state_r: th.Tensor,
@@ -165,22 +166,23 @@ def global_trs_state_from_local_trs_state_no_grad(
     that explicitly disables gradient computation using torch.no_grad(). Useful for
     inference-only forward passes to reduce memory usage.
 
-    Args:
-        local_state_t: Local joint translations, shape (batch_size, num_joints, 3)
-        local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3)
-        local_state_s: Local joint scales, shape (batch_size, num_joints, 1)
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs
-        save_intermediate_results: Whether to save intermediate states for backprop
-        use_double_precision: Whether to use float64 for numerical stability
+    :param local_state_t: Local joint translations, shape (batch_size, num_joints, 3)
+    :param local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3)
+    :param local_state_s: Local joint scales, shape (batch_size, num_joints, 1)
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs
+    :param save_intermediate_results: Whether to save intermediate states for backprop
+    :param use_double_precision: Whether to use float64 for numerical stability
 
-    Returns:
-        global_state_t: Global joint translations, shape (batch_size, num_joints, 3)
-        global_state_r: Global joint rotations, shape (batch_size, num_joints, 3, 3)
-        global_state_s: Global joint scales, shape (batch_size, num_joints, 1)
-        intermediate_results: List of (t, r, s) tuples from forward pass
+    :return: A tuple ``(global_state_t, global_state_r, global_state_s, intermediate_results)``:
 
-    See Also:
-        :func:`global_trs_state_from_local_trs_state_impl`: Implementation function
+        - ``global_state_t``: Global joint translations, shape (batch_size, num_joints, 3)
+        - ``global_state_r``: Global joint rotations, shape (batch_size, num_joints, 3, 3)
+        - ``global_state_s``: Global joint scales, shape (batch_size, num_joints, 1)
+        - ``intermediate_results``: List of (t, r, s) tuples from forward pass
+
+    .. seealso::
+
+        - :func:`global_trs_state_from_local_trs_state_impl`: Implementation function
     """
     with th.no_grad():
         outputs = global_trs_state_from_local_trs_state_impl(
@@ -194,7 +196,6 @@ def global_trs_state_from_local_trs_state_no_grad(
     return outputs
 
 
-@th.jit.script
 def global_trs_state_from_local_trs_state_backprop(
     joint_state_t: th.Tensor,
     joint_state_r: th.Tensor,
@@ -227,18 +228,22 @@ def global_trs_state_from_local_trs_state_backprop(
     level 1: [2, 3] <- [1, 1]
     now the chain is [0, 01, 012, 0123]
 
-    now consider backward, for level 0 we need to cast
-    {
-        g(s1), g(s1s2), g(s1s2s3), g(s1s2s3s4);
-        g(R1), g(R1R2), g(R1R2R3), g(R1R2R3R4);
-        g(t1), g(t1+s1R1t2), g(s1+s1R2t2+s1R1s2R2t3), ...
-    }
-    into
-    {
-        g(s1), g(s1s2), g(s3), g(s3s4);
-        g(R1), g(R1R2), g(R3), g(R3R4);
-        g(t1), g(t1+s1R1t2), g(t3), g(t3+s3R3t4)
-    }
+    now consider backward, for level 0 we need to cast::
+
+        {
+            g(s1), g(s1s2), g(s1s2s3), g(s1s2s3s4);
+            g(R1), g(R1R2), g(R1R2R3), g(R1R2R3R4);
+            g(t1), g(t1+s1R1t2), g(s1+s1R2t2+s1R1s2R2t3), ...
+        }
+
+    into::
+
+        {
+            g(s1), g(s1s2), g(s3), g(s3s4);
+            g(R1), g(R1R2), g(R3), g(R3R4);
+            g(t1), g(t1+s1R1t2), g(t3), g(t3+s3R3t4)
+        }
+
     which is actually in reverse order of forward levels.
     """
     dtype = joint_state_t.dtype
@@ -331,6 +336,13 @@ def global_trs_state_from_local_trs_state_backprop(
 
 
 class ForwardKinematicsFromLocalTransformationJIT(th.autograd.Function):
+    """PyTorch autograd function for differentiable forward kinematics on TRS states.
+
+    The forward pass composes local TRS transforms down the hierarchy and saves intermediate
+    results; the backward pass uses them to propagate gradients back to the local transforms.
+    Used internally by :func:`global_trs_state_from_local_trs_state`.
+    """
+
     @staticmethod
     # pyre-ignore[14]
     def forward(
@@ -344,14 +356,12 @@ class ForwardKinematicsFromLocalTransformationJIT(th.autograd.Function):
         """
         Compute forward pass for differentiable forward kinematics using TRS representation.
 
-        Args:
-            local_state_t: Local joint translations, shape (batch_size, num_joints, 3)
-            local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3)
-            local_state_s: Local joint scales, shape (batch_size, num_joints, 1)
-            prefix_mul_indices: List of [child_index, parent_index] tensor pairs
+        :param local_state_t: Local joint translations, shape (batch_size, num_joints, 3)
+        :param local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3)
+        :param local_state_s: Local joint scales, shape (batch_size, num_joints, 1)
+        :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs
 
-        Returns:
-            Tuple of (global_state_t, global_state_r, global_state_s, intermediate_results)
+        :return: Tuple of (global_state_t, global_state_r, global_state_s, intermediate_results)
         """
         return global_trs_state_from_local_trs_state_no_grad(
             local_state_t,
@@ -367,10 +377,9 @@ class ForwardKinematicsFromLocalTransformationJIT(th.autograd.Function):
         """
         Save context for backward pass.
 
-        Args:
-            ctx: Context object for saving tensors and data
-            inputs: Tuple of (local_state_t, local_state_r, local_state_s, prefix_mul_indices)
-            outputs: Tuple of (joint_state_t, joint_state_r, joint_state_s, intermediate_results)
+        :param ctx: Context object for saving tensors and data
+        :param inputs: Tuple of (local_state_t, local_state_r, local_state_s, prefix_mul_indices)
+        :param outputs: Tuple of (joint_state_t, joint_state_r, joint_state_s, intermediate_results)
         """
         (
             _,
@@ -403,6 +412,17 @@ class ForwardKinematicsFromLocalTransformationJIT(th.autograd.Function):
         grad_joint_state_s: th.Tensor,
         _0,
     ) -> Tuple[th.Tensor, th.Tensor, th.Tensor, None]:
+        """Backward pass: propagate gradients from global to local TRS states.
+
+        :param ctx: Autograd context holding the forward pass results.
+        :param grad_joint_state_t: Gradient with respect to the global translations.
+        :param grad_joint_state_r: Gradient with respect to the global rotation matrices.
+        :param grad_joint_state_s: Gradient with respect to the global scales.
+        :param _0: Unused gradient with respect to the intermediate results.
+
+        :return: The gradients with respect to the local translations, rotations and scales, followed by
+            ``None`` for the non-differentiable input.
+        """
         (
             joint_state_t,
             joint_state_r,
@@ -441,25 +461,27 @@ def global_trs_state_from_local_trs_state(
     This is the main entry point for forward kinematics using TRS states. It automatically
     selects between JIT-compiled and autograd-enabled implementations based on the execution context.
 
-    Args:
-        local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
-        local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
-        local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs defining the kinematic hierarchy traversal order.
+    :param local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
+    :param local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
+    :param local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs defining the kinematic hierarchy traversal order.
 
-    Returns:
-        global_state_t: Global joint translations, shape (batch_size, num_joints, 3).
-        global_state_r: Global joint rotations, shape (batch_size, num_joints, 3, 3).
-        global_state_s: Global joint scales, shape (batch_size, num_joints, 1).
+    :return: A tuple ``(global_state_t, global_state_r, global_state_s)``:
 
-    Note:
+        - ``global_state_t``: Global joint translations, shape (batch_size, num_joints, 3).
+        - ``global_state_r``: Global joint rotations, shape (batch_size, num_joints, 3, 3).
+        - ``global_state_s``: Global joint scales, shape (batch_size, num_joints, 1).
+
+    .. note::
+
         When called within torch.jit.script or torch.jit.trace context, uses the JIT-compiled
         implementation for maximum performance. Otherwise, uses the autograd-enabled version
         for gradient computation.
 
-    See Also:
-        :func:`global_trs_state_from_local_trs_state_impl`: JIT implementation
-        :func:`local_trs_state_from_joint_params`: Convert joint parameters to local states
+    .. seealso::
+
+        - :func:`global_trs_state_from_local_trs_state_impl`: JIT implementation
+        - :func:`local_trs_state_from_joint_params`: Convert joint parameters to local states
     """
     if th.jit.is_tracing() or th.jit.is_scripting():
         (
@@ -504,19 +526,20 @@ def global_trs_state_from_local_trs_state_forward_only(
     This is a forward-only version that bypasses autograd completely, used when
     gradients are not needed and maximum performance is required.
 
-    Args:
-        local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
-        local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
-        local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs.
+    :param local_state_t: Local joint translations, shape (batch_size, num_joints, 3).
+    :param local_state_r: Local joint rotations, shape (batch_size, num_joints, 3, 3).
+    :param local_state_s: Local joint scales, shape (batch_size, num_joints, 1).
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs.
 
-    Returns:
-        global_state_t: Global joint translations, shape (batch_size, num_joints, 3).
-        global_state_r: Global joint rotations, shape (batch_size, num_joints, 3, 3).
-        global_state_s: Global joint scales, shape (batch_size, num_joints, 1).
+    :return: A tuple ``(global_state_t, global_state_r, global_state_s)``:
 
-    See Also:
-        :func:`global_trs_state_from_local_trs_state`: Main user-facing function with autograd
+        - ``global_state_t``: Global joint translations, shape (batch_size, num_joints, 3).
+        - ``global_state_r``: Global joint rotations, shape (batch_size, num_joints, 3, 3).
+        - ``global_state_s``: Global joint scales, shape (batch_size, num_joints, 1).
+
+    .. seealso::
+
+        - :func:`global_trs_state_from_local_trs_state`: Main user-facing function with autograd
     """
     (
         joint_state_t,
@@ -536,7 +559,6 @@ def global_trs_state_from_local_trs_state_forward_only(
     )
 
 
-@th.jit.script
 def skinning(
     template: th.Tensor,
     t: th.Tensor,
@@ -549,8 +571,7 @@ def skinning(
     vert_indices_flattened: th.Tensor,
 ) -> th.Tensor:
     r"""
-    LBS skinning formula as is in lbs_pytorch:
-    https://ghe.oculus-rep.com/ydong142857/lbs_pytorch
+    Linear blend skinning with TRS joint transforms.
 
     TODO: we might want to change skinning to double precision
     with current float32 formulation the numerical error is bigger than 1e-3 level
@@ -560,20 +581,17 @@ def skinning(
     y_i = \sum_j w_ij (s_j * r_j * (r0_j * x_i + t0_j) + t_j)
     where \sum_j w_ij = 1, \forall i
 
-    Args:
-        template: (B, V, 3) LBS template
-        t: (B, J, 3) Translation of the joints
-        r: (B, J, 3, 3) Rotation of the joints
-        s: (B, J, 1) Scale of the joints
-        t0: (J, 3) Translation of inverse bind pose
-        r0: (J, 3, 3) Rotation of inverse bind pose
-        (for our setting, s0 == 1)
-        skin_indices_flattened: (N, ) LBS skinning nbr joint indices
-        skin_weights_flattened: (N, ) LBS skinning nbr joint weights
-        vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
+    :param template: (B, V, 3) LBS template
+    :param t: (B, J, 3) Translation of the joints
+    :param r: (B, J, 3, 3) Rotation of the joints
+    :param s: (B, J, 1) Scale of the joints
+    :param t0: (J, 3) Translation of inverse bind pose
+    :param r0: (J, 3, 3) Rotation of inverse bind pose (its scale is assumed to be 1)
+    :param skin_indices_flattened: (N, ) LBS skinning nbr joint indices
+    :param skin_weights_flattened: (N, ) LBS skinning nbr joint weights
+    :param vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
 
-    Returns:
-        skinned: (B, V, 3) Skinned mesh
+    :return: (B, V, 3) Skinned mesh
     """
     batch_size = t.shape[0]
     if template.shape[0] != batch_size:
@@ -599,7 +617,6 @@ def skinning(
     return skinned
 
 
-@th.jit.script
 def multi_topology_skinning(
     template: th.Tensor,
     t: th.Tensor,
@@ -612,8 +629,7 @@ def multi_topology_skinning(
     vert_indices_flattened: th.Tensor,
 ) -> th.Tensor:
     r"""
-    LBS skinning formula as is in lbs_pytorch:
-    https://ghe.oculus-rep.com/ydong142857/lbs_pytorch
+    Linear blend skinning with TRS joint transforms.
 
     The difference here is that we assume that the flattened indices are for multiple
     topologies. So vert_indices_flattened needs to flattened with the batch dimension.
@@ -626,20 +642,17 @@ def multi_topology_skinning(
     y_i = \sum_j w_ij (s_j * r_j * (r0_j * x_i + t0_j) + t_j)
     where \sum_j w_ij = 1, \forall i
 
-    Args:
-        template: (B, V, 3) LBS template
-        t: (B, J, 3) Translation of the joints
-        r: (B, J, 3, 3) Rotation of the joints
-        s: (B, J, 1) Scale of the joints
-        t0: (J, 3) Translation of inverse bind pose
-        r0: (J, 3, 3) Rotation of inverse bind pose
-        (for our setting, s0 == 1)
-        skin_indices_flattened: (N, ) LBS skinning nbr joint indices
-        skin_weights_flattened: (N, ) LBS skinning nbr joint weights
-        vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
+    :param template: (B, V, 3) LBS template
+    :param t: (B, J, 3) Translation of the joints
+    :param r: (B, J, 3, 3) Rotation of the joints
+    :param s: (B, J, 1) Scale of the joints
+    :param t0: (J, 3) Translation of inverse bind pose
+    :param r0: (J, 3, 3) Rotation of inverse bind pose (its scale is assumed to be 1)
+    :param skin_indices_flattened: (N, ) LBS skinning nbr joint indices
+    :param skin_weights_flattened: (N, ) LBS skinning nbr joint weights
+    :param vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
 
-    Returns:
-        skinned: (B, V, 3) Skinned mesh
+    :return: (B, V, 3) Skinned mesh
     """
     batch_size = t.shape[0]
     if template.shape[0] != batch_size:
@@ -697,17 +710,16 @@ def unpose_from_global_joint_state(
     The inverse function of skinning().
     WARNING: the precision is low...
 
-    Args:
-        verts: [batch_size, num_verts, 3]
-        t: (B, J, 3) Translation of the joints
-        r: (B, J, 3, 3) Rotation of the joints
-        s: (B, J, 1) Scale of the joints
-        t0: (J, 3) Translation of inverse bind pose
-        r0: (J, 3, 3) Rotation of inverse bind pose
-        skin_indices_flattened: (N, ) LBS skinning nbr joint indices
-        skin_weights_flattened: (N, ) LBS skinning nbr joint weights
-        vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
-        with_high_precision: if True, use high precision solver (LDLT), but requires a cuda device sync
+    :param verts: [batch_size, num_verts, 3]
+    :param t: (B, J, 3) Translation of the joints
+    :param r: (B, J, 3, 3) Rotation of the joints
+    :param s: (B, J, 1) Scale of the joints
+    :param t0: (J, 3) Translation of inverse bind pose
+    :param r0: (J, 3, 3) Rotation of inverse bind pose
+    :param skin_indices_flattened: (N, ) LBS skinning nbr joint indices
+    :param skin_weights_flattened: (N, ) LBS skinning nbr joint weights
+    :param vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
+    :param with_high_precision: if True, use high precision solver (LDLT), but requires a cuda device sync
     """
     dtype = verts.dtype
     device = verts.device
@@ -756,7 +768,6 @@ def unpose_from_global_joint_state(
     return unposed_mesh
 
 
-@th.jit.script
 def get_local_state_from_joint_params(
     joint_params: th.Tensor,
     joint_offset: th.Tensor,
@@ -767,19 +778,21 @@ def get_local_state_from_joint_params(
     """
     calculate local joint state from joint parameters.
 
-    Args:
-        joint_params: [batch_size, num_joints, 7] or [batch_size, num_joints * 7]
-        joint_offset: [num_joints, 3]
-        joint_rotation: [num_joints, 3, 3]
-        allow_inverse_kinematic_chain: if set to True, this hints that the kinematic
-            chain might be reversed (e.g. from wrist to root). This leads to a few
-            changes in assumption. One of the major difference is that the root joint
-            always has identity [0, I, 1] transformation.
+    :param joint_params: [batch_size, num_joints, 7] or [batch_size, num_joints * 7]
+    :param joint_offset: [num_joints, 3]
+    :param joint_rotation: [num_joints, 3, 3]
+    :param joint_parents: [num_joints] parent index of each joint, -1 for the root; required
+        when ``allow_inverse_kinematic_chain`` is True
+    :param allow_inverse_kinematic_chain: if set to True, this hints that the kinematic
+        chain might be reversed (e.g. from wrist to root). This leads to a few
+        changes in assumption. One of the major difference is that the root joint
+        always has identity [0, I, 1] transformation.
 
-    Returns:
-        local_state_t: [batch_size, num_joints, 3]
-        local_state_r: [batch_size, num_joints, 3, 3]
-        local_state_s: [batch_size, num_joints, 1]
+    :return: A tuple ``(local_state_t, local_state_r, local_state_s)``:
+
+        - ``local_state_t``: [batch_size, num_joints, 3]
+        - ``local_state_r``: [batch_size, num_joints, 3, 3]
+        - ``local_state_s``: [batch_size, num_joints, 1]
     """
     if len(joint_params.shape) == 2:
         # reshape joint_params as (batch_size, num_joints, 7)

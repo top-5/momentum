@@ -38,13 +38,19 @@ Individual functions are also available:
 - :func:`add_skinned_mesh` / :func:`update_skinned_mesh` — upload mesh data once
   and update only bone transforms
 - :func:`add_joints` / :func:`update_joints` — manage skeleton joint frames
+- :func:`add_collision_geometry` / :func:`update_collision_geometry` — manage
+  collision proxy capsules, ellipsoids, and boxes
 - :func:`add_character` / :func:`update_character` / :func:`remove_character` —
   manage a complete character
+
+Mesh wireframe and collision proxy visibility are controlled through viser's
+built-in scene-tree panel (each is its own scene node), so no bespoke GUI
+toggle is provided — a single control avoids the desync between a custom
+checkbox and the scene tree's client-side visibility override.
 
 GUI widget helpers (optional, for apps building interactive viewers):
 
 - :func:`add_character_param_sliders` — one slider per model parameter
-- :func:`add_wireframe_toggle` — checkbox that toggles a character's mesh/wireframe
 - :func:`add_log_panel` — scrollable HTML log strip (returns a :class:`LogPanel`)
 """
 
@@ -55,11 +61,46 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, TypeAlias
 
 import numpy as np
-from pymomentum.quaternion_np import from_rotation_matrix
+from pymomentum.quaternion_np import (
+    align_z_with,
+    from_rotation_matrix,
+    rotate_vector_assume_normalized,
+    to_rotation_matrix_assume_normalized,
+)
 
 if TYPE_CHECKING:
     import viser
     from pymomentum.geometry import Character, Mesh  # @manual=:geometry
+
+
+@dataclass
+class _CollisionCapsuleHandles:
+    """Handles for the three primitives that render one capsule."""
+
+    cylinder: Any
+    start_sphere: Any
+    end_sphere: Any
+
+
+@dataclass
+class _CollisionEllipsoidHandles:
+    """Handle for the single icosphere that renders one ellipsoid."""
+
+    ellipsoid: Any
+
+
+@dataclass
+class _CollisionBoxHandles:
+    """Handle for the single box mesh that renders one box."""
+
+    box: Any
+
+
+# Union of all collision primitive handle types stored in
+# :attr:`CharacterHandles.collision_handles`, in collision-geometry order.
+_CollisionPrimitiveHandles: TypeAlias = (
+    _CollisionCapsuleHandles | _CollisionEllipsoidHandles | _CollisionBoxHandles
+)
 
 
 @dataclass
@@ -74,6 +115,8 @@ class CharacterHandles:
     bones_handle: Any | None = None
     mesh_handle: Any | None = None
     wireframe_handle: Any | None = None
+    collision_root_handle: Any | None = None
+    collision_handles: list[_CollisionPrimitiveHandles] = field(default_factory=list)
 
 
 @dataclass
@@ -91,6 +134,58 @@ _ColoredMeshGroups: TypeAlias = list[
 
 #: Default scale factor to convert momentum units (cm) to meters for viser.
 CM_TO_M: float = 0.01
+
+# Matches the Rerun viewer and the C++ logger so the same proxy looks identical
+# across visualization backends.
+_COLLISION_PROXY_COLOR: tuple[int, int, int] = (128, 64, 64)
+
+# Cached unit-sphere mesh used to render ellipsoid collision proxies. Viser has no
+# ellipsoid primitive, and the icosphere/box per-axis ``scale`` prop is shadowed by
+# the handle's dataclass default in this viser version (it does not reflect on the
+# handle). So we bake the per-axis half-sizes directly into a unit-sphere mesh's
+# vertices instead.
+_UNIT_SPHERE: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _unit_sphere_mesh() -> tuple[np.ndarray, np.ndarray]:
+    """Return cached (vertices, faces) for a radius-1 UV sphere centered at origin."""
+    global _UNIT_SPHERE
+    if _UNIT_SPHERE is not None:
+        return _UNIT_SPHERE
+
+    n_lat = 16  # number of stacks (excluding the two poles)
+    n_lon = 24  # number of slices around the equator
+    thetas = np.linspace(0.0, math.pi, n_lat + 2)[1:-1]  # exclude poles
+    phis = np.linspace(0.0, 2.0 * math.pi, n_lon, endpoint=False)
+
+    ring_x = np.outer(np.sin(thetas), np.cos(phis))
+    ring_y = np.outer(np.sin(thetas), np.sin(phis))
+    ring_z = np.outer(np.cos(thetas), np.ones_like(phis))
+    ring_vertices = np.stack([ring_x.ravel(), ring_y.ravel(), ring_z.ravel()], axis=1)
+    top = np.array([[0.0, 0.0, 1.0]], dtype=np.float64)
+    bottom = np.array([[0.0, 0.0, -1.0]], dtype=np.float64)
+    vertices = np.concatenate([ring_vertices, top, bottom], axis=0).astype(np.float32)
+
+    top_index = ring_vertices.shape[0]
+    bottom_index = top_index + 1
+    faces: list[tuple[int, int, int]] = []
+    for i in range(n_lat - 1):
+        for j in range(n_lon):
+            j_next = (j + 1) % n_lon
+            a = i * n_lon + j
+            b = i * n_lon + j_next
+            c = (i + 1) * n_lon + j
+            d = (i + 1) * n_lon + j_next
+            faces.append((a, c, b))
+            faces.append((b, c, d))
+    for j in range(n_lon):
+        j_next = (j + 1) % n_lon
+        faces.append((top_index, j, j_next))
+        last_ring = (n_lat - 1) * n_lon
+        faces.append((bottom_index, last_ring + j_next, last_ring + j))
+
+    _UNIT_SPHERE = (vertices, np.asarray(faces, dtype=np.int32))
+    return _UNIT_SPHERE
 
 
 def _xyzw_to_wxyz(q: np.ndarray) -> np.ndarray:
@@ -160,11 +255,6 @@ def _solid_mesh_handles(mesh_handle: Any | None) -> list[Any]:
     if isinstance(mesh_handle, list):
         return [part.handle for part in mesh_handle]
     return [mesh_handle]
-
-
-def _set_solid_mesh_visible(mesh_handle: Any | None, visible: bool) -> None:
-    for handle in _solid_mesh_handles(mesh_handle):
-        handle.visible = visible
 
 
 def _remove_solid_mesh(mesh_handle: Any | None) -> None:
@@ -277,6 +367,33 @@ def add_floor(
     )
 
 
+def update_mesh_vertices(
+    mesh_handle: Any,
+    wireframe_handle: Any | None,
+    vertices: np.ndarray,
+    *,
+    scale: float = CM_TO_M,
+) -> None:
+    """Update vertex positions of existing mesh handles from a vertex array.
+
+    :param mesh_handle: The solid mesh handle from :func:`add_mesh`.
+    :param wireframe_handle: The wireframe handle from :func:`add_mesh`.
+    :param vertices: The new vertex positions.
+    :param scale: Unit conversion factor.  Defaults to :data:`CM_TO_M`.
+    """
+    if scale == 1.0:
+        vertices = np.ascontiguousarray(vertices, dtype=np.float32)
+    else:
+        vertices = np.asarray(vertices, dtype=np.float32) * scale
+    if isinstance(mesh_handle, list):
+        for part in mesh_handle:
+            part.handle.vertices = vertices[part.vertex_indices]
+    else:
+        mesh_handle.vertices = vertices
+    if wireframe_handle is not None:
+        wireframe_handle.vertices = vertices
+
+
 def update_mesh(
     mesh_handle: Any,
     wireframe_handle: Any | None,
@@ -291,14 +408,7 @@ def update_mesh(
     :param mesh: The new posed mesh.
     :param scale: Unit conversion factor.  Defaults to :data:`CM_TO_M`.
     """
-    vertices = np.asarray(mesh.vertices, dtype=np.float32) * scale
-    if isinstance(mesh_handle, list):
-        for part in mesh_handle:
-            part.handle.vertices = vertices[part.vertex_indices]
-    else:
-        mesh_handle.vertices = vertices
-    if wireframe_handle is not None:
-        wireframe_handle.vertices = vertices
+    update_mesh_vertices(mesh_handle, wireframe_handle, mesh.vertices, scale=scale)
 
 
 def _max_nonzero_skin_influences(
@@ -502,14 +612,47 @@ def update_skinned_mesh(
     :param skel_state: Skeleton state array of shape ``(n_joints, 8)``.
     :param scale: Unit conversion factor for bone translations.
     """
+    positions = skel_state[:, :3] * scale
+    wxyzs = np.empty((skel_state.shape[0], 4), dtype=np.float32)
+    wxyzs[:, 0] = skel_state[:, 6]
+    wxyzs[:, 1:] = skel_state[:, 3:6]
+    update_skinned_mesh_transforms(skinned_mesh_handle, positions, wxyzs)
+
+
+def update_skinned_mesh_transforms(
+    skinned_mesh_handle: Any,
+    positions: np.ndarray,
+    wxyzs: np.ndarray,
+) -> None:
+    """Update a skinned mesh from precomputed bone transforms.
+
+    :param skinned_mesh_handle: The handle returned by :func:`add_skinned_mesh`.
+        This may be a list of uniformly colored skinned submesh handles.
+    :param positions: Bone positions with shape ``(n_joints, 3)`` in scene units.
+    :param wxyzs: Bone orientations with shape ``(n_joints, 4)`` in Viser's
+        ``wxyz`` quaternion order.
+    """
+    positions = np.asarray(positions, dtype=np.float32)
+    wxyzs = np.asarray(wxyzs, dtype=np.float32)
+    if positions.ndim != 2 or positions.shape[1] != 3:
+        raise ValueError(
+            "update_skinned_mesh_transforms() expected positions with shape "
+            f"(n_joints, 3); got {positions.shape}"
+        )
+    if wxyzs.shape != (positions.shape[0], 4):
+        raise ValueError(
+            "update_skinned_mesh_transforms() expected wxyzs with shape "
+            f"({positions.shape[0]}, 4); got {wxyzs.shape}"
+        )
+
     handles = _skinned_mesh_handles(skinned_mesh_handle)
     if not handles:
-        raise ValueError("update_skinned_mesh() requires skinned mesh handle(s)")
+        raise ValueError(
+            "update_skinned_mesh_transforms() requires skinned mesh handle(s)"
+        )
 
-    positions = skel_state[:, :3].astype(np.float64) * scale
-    wxyzs = _xyzw_to_wxyz(skel_state[:, 3:7])
     for handle in handles:
-        _update_skinned_mesh_handle(handle, positions, wxyzs, skel_state.shape[0])
+        _update_skinned_mesh_handle(handle, positions, wxyzs, positions.shape[0])
 
 
 def _update_skinned_mesh_handle(
@@ -535,16 +678,424 @@ def _build_bone_segments(
     scale: float = 1.0,
 ) -> np.ndarray | None:
     """Build an (N, 2, 3) array of bone line segments from parent-child joints."""
-    joint_parents: list[int] = list(character.skeleton.joint_parents)
-    n_joints = len(joint_parents)
-    segments: list[list[np.ndarray]] = []
-    for i in range(n_joints):
-        parent_idx = joint_parents[i]
-        if 0 <= parent_idx < n_joints:
-            segments.append([skel_state[parent_idx, :3], skel_state[i, :3]])
-    if not segments:
+    positions = np.asarray(skel_state[:, :3] * scale, dtype=np.float32)
+    return _build_bone_segments_from_positions(character, positions)
+
+
+def _build_bone_segments_from_positions(
+    character: Character,
+    positions: np.ndarray,
+) -> np.ndarray | None:
+    """Build bone line segments from scene-space joint positions."""
+    joint_parents = np.asarray(character.skeleton.joint_parents, dtype=np.intp)
+    child_indices = np.arange(joint_parents.shape[0], dtype=np.intp)
+    valid = (joint_parents >= 0) & (joint_parents < joint_parents.shape[0])
+    if not np.any(valid):
         return None
-    return np.array(segments, dtype=np.float32) * scale
+    segments = np.stack(
+        (
+            positions[joint_parents[valid]],
+            positions[child_indices[valid]],
+        ),
+        axis=1,
+    )
+    return np.asarray(segments, dtype=np.float32)
+
+
+def _wxyz_from_z_axis(direction: np.ndarray) -> np.ndarray:
+    """Return a wxyz quaternion that rotates +Z onto *direction*."""
+    return _xyzw_to_wxyz(align_z_with(direction))
+
+
+def _is_capsule(primitive: Any) -> bool:
+    return hasattr(primitive, "length")
+
+
+def _is_ellipsoid(primitive: Any) -> bool:
+    return hasattr(primitive, "radii")
+
+
+def _is_box(primitive: Any) -> bool:
+    return hasattr(primitive, "half_extents")
+
+
+def _collision_primitive_world_transform(
+    primitive: Any,
+    skel_state: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compose a primitive's world transform from its parent joint state.
+
+    Mirrors momentum's C++ collision convention
+    (``CollisionGeometryStateT::update`` in ``collision_geometry_state.cpp``):
+    ``transform = parentTransform * primitive.transformation``, with the center
+    taken from the composed translation and the orientation from the composed
+    rotation. World-space primitives without a parent joint
+    (``parent == kInvalidIndex``) use an identity parent transform.
+
+    :return: A tuple of (center, world xyzw quaternion, parent joint scale).
+        Ellipsoid radii and box half-extents are scaled by the parent joint
+        scale only, matching the C++ state update.
+    """
+    local = np.asarray(primitive.transformation, dtype=np.float64)
+    parent_scale = 1.0
+    parent_transform = np.eye(4, dtype=np.float64)
+    parent = int(primitive.parent)
+    if 0 <= parent < skel_state.shape[0]:
+        parent_scale = float(skel_state[parent, 7])
+        parent_rotation = to_rotation_matrix_assume_normalized(
+            skel_state[parent, 3:7][None, :]
+        )[0]
+        parent_transform[:3, :3] = parent_rotation * parent_scale
+        parent_transform[:3, 3] = skel_state[parent, :3]
+
+    world = parent_transform @ local
+    world_scale = float(np.linalg.norm(world[:3, 0]))
+    if world_scale <= 1e-8:
+        world_scale = 1.0
+    rotation = world[:3, :3] / world_scale
+    world_quat = from_rotation_matrix(rotation[None, :, :])[0].astype(np.float64)
+    return world[:3, 3], world_quat, parent_scale
+
+
+def _ellipsoid_render_state(
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (center, xyzw quaternion, half_sizes) for one ellipsoid in scene units."""
+    center, quaternion, parent_scale = _collision_primitive_world_transform(
+        primitive, skel_state
+    )
+    half_sizes = np.asarray(primitive.radii, dtype=np.float64) * parent_scale * scale
+    return center * scale, quaternion, np.maximum(half_sizes, 1e-8)
+
+
+def _box_render_state(
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (center, xyzw quaternion, half_sizes) for one box in scene units."""
+    center, quaternion, parent_scale = _collision_primitive_world_transform(
+        primitive, skel_state
+    )
+    half_sizes = (
+        np.asarray(primitive.half_extents, dtype=np.float64) * parent_scale * scale
+    )
+    return center * scale, quaternion, np.maximum(half_sizes, 1e-8)
+
+
+def _capsule_render_segment(
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Return (start, end, radius) for one capsule centerline in scene units.
+
+    Uses the same parent-scale convention as the C++ collision state: the
+    centerline runs along the local X axis (scaled by parent joint scale), and
+    the rendered radius is the larger tapered endpoint radius scaled by the
+    parent joint scale.
+    """
+    transform = np.asarray(primitive.transformation, dtype=np.float64)
+    length = float(primitive.length)
+    radius = float(np.max(np.asarray(primitive.radius, dtype=np.float64)))
+
+    parent = int(primitive.parent)
+    if 0 <= parent < skel_state.shape[0]:
+        parent_t = skel_state[parent, :3].astype(np.float64)
+        parent_q = skel_state[parent, 3:7].astype(np.float64)
+        parent_scale = float(skel_state[parent, 7])
+    else:
+        parent_t = np.zeros(3, dtype=np.float64)
+        parent_q = np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+        parent_scale = 1.0
+
+    local_start = transform[:3, 3]
+    local_end = local_start + transform[:3, 0] * length
+    start = (
+        parent_t + rotate_vector_assume_normalized(parent_q, local_start * parent_scale)
+    ) * scale
+    end = (
+        parent_t + rotate_vector_assume_normalized(parent_q, local_end * parent_scale)
+    ) * scale
+    rendered_radius = max(radius * abs(parent_scale) * scale, 1e-8)
+    return start, end, rendered_radius
+
+
+def add_collision_geometry(
+    server: viser.ViserServer,
+    entity_path: str,
+    character: Character,
+    skel_state: np.ndarray,
+    *,
+    scale: float = CM_TO_M,
+    color: tuple[int, int, int] = _COLLISION_PROXY_COLOR,
+    opacity: float = 0.45,
+    visible: bool = True,
+) -> tuple[Any, list[_CollisionPrimitiveHandles]]:
+    """Add collision proxy primitives to the viser scene.
+
+    Momentum stores tapered capsules, ellipsoids, and boxes. Capsules are
+    rendered as a cylinder plus two end icospheres using the larger endpoint
+    radius (viser does not expose tapered capsules); ellipsoids are rendered as a
+    scaled icosphere and boxes as a box mesh.
+
+    :param server: The viser server instance.
+    :param entity_path: Scene-graph path for the collision proxy group.
+    :param character: The character whose collision geometry is visualized.
+    :param skel_state: Skeleton state array of shape ``(n_joints, 8)``.
+    :param scale: Unit conversion factor. Defaults to :data:`CM_TO_M`.
+    :param color: RGB color tuple for the collision proxies.
+    :param opacity: Material opacity for the proxies.
+    :param visible: Initial visibility for the collision proxy group.
+    :return: A tuple of (root_handle, collision primitive handle groups), one
+        handle group per primitive in collision-geometry order.
+    """
+    root_handle = server.scene.add_frame(
+        entity_path,
+        show_axes=False,
+        visible=visible,
+    )
+    collision_handles: list[_CollisionPrimitiveHandles] = []
+    for i, primitive in enumerate(character.collision_geometry):
+        primitive_path = f"{entity_path}/{i}"
+        if _is_capsule(primitive):
+            collision_handles.append(
+                _add_collision_capsule(
+                    server, primitive_path, primitive, skel_state, scale, color, opacity
+                )
+            )
+        elif _is_ellipsoid(primitive):
+            collision_handles.append(
+                _add_collision_ellipsoid(
+                    server, primitive_path, primitive, skel_state, scale, color, opacity
+                )
+            )
+        elif _is_box(primitive):
+            collision_handles.append(
+                _add_collision_box(
+                    server, primitive_path, primitive, skel_state, scale, color, opacity
+                )
+            )
+        else:
+            raise ValueError(
+                f"Unsupported collision primitive at index {i}: "
+                f"{type(primitive).__name__}"
+            )
+
+    return root_handle, collision_handles
+
+
+def _add_collision_capsule(
+    server: viser.ViserServer,
+    primitive_path: str,
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+    color: tuple[int, int, int],
+    opacity: float,
+) -> _CollisionCapsuleHandles:
+    start, end, rendered_radius = _capsule_render_segment(primitive, skel_state, scale)
+    direction = end - start
+    height = max(float(np.linalg.norm(direction)), 1e-8)
+
+    cylinder = server.scene.add_cylinder(
+        f"{primitive_path}/body",
+        radius=rendered_radius,
+        height=height,
+        color=color,
+        radial_segments=16,
+        opacity=opacity,
+        side="double",
+        cast_shadow=False,
+        receive_shadow=False,
+        position=(start + end) * 0.5,
+        wxyz=_wxyz_from_z_axis(direction),
+        visible=True,
+    )
+    start_sphere = server.scene.add_icosphere(
+        f"{primitive_path}/start",
+        radius=rendered_radius,
+        color=color,
+        subdivisions=1,
+        opacity=opacity,
+        cast_shadow=False,
+        receive_shadow=False,
+        position=start,
+        visible=True,
+    )
+    end_sphere = server.scene.add_icosphere(
+        f"{primitive_path}/end",
+        radius=rendered_radius,
+        color=color,
+        subdivisions=1,
+        opacity=opacity,
+        cast_shadow=False,
+        receive_shadow=False,
+        position=end,
+        visible=True,
+    )
+    return _CollisionCapsuleHandles(
+        cylinder=cylinder,
+        start_sphere=start_sphere,
+        end_sphere=end_sphere,
+    )
+
+
+def _add_collision_ellipsoid(
+    server: viser.ViserServer,
+    primitive_path: str,
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+    color: tuple[int, int, int],
+    opacity: float,
+) -> _CollisionEllipsoidHandles:
+    center, quaternion, half_sizes = _ellipsoid_render_state(
+        primitive, skel_state, scale
+    )
+    # Bake the per-axis half-sizes into the mesh vertices: viser has no ellipsoid
+    # primitive, and the icosphere ``scale`` prop does not reflect on the handle.
+    unit_vertices, faces = _unit_sphere_mesh()
+    ellipsoid = server.scene.add_mesh_simple(
+        f"{primitive_path}/body",
+        vertices=(unit_vertices * half_sizes).astype(np.float32),
+        faces=faces,
+        color=color,
+        opacity=opacity,
+        cast_shadow=False,
+        receive_shadow=False,
+        wxyz=_xyzw_to_wxyz(quaternion),
+        position=center,
+        visible=True,
+    )
+    return _CollisionEllipsoidHandles(ellipsoid=ellipsoid)
+
+
+def _add_collision_box(
+    server: viser.ViserServer,
+    primitive_path: str,
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+    color: tuple[int, int, int],
+    opacity: float,
+) -> _CollisionBoxHandles:
+    center, quaternion, half_sizes = _box_render_state(primitive, skel_state, scale)
+    box = server.scene.add_box(
+        f"{primitive_path}/body",
+        dimensions=tuple(float(v) for v in 2.0 * half_sizes),
+        color=color,
+        opacity=opacity,
+        cast_shadow=False,
+        receive_shadow=False,
+        wxyz=_xyzw_to_wxyz(quaternion),
+        position=center,
+        visible=True,
+    )
+    return _CollisionBoxHandles(box=box)
+
+
+def update_collision_geometry(
+    collision_handles: list[_CollisionPrimitiveHandles],
+    character: Character,
+    skel_state: np.ndarray,
+    *,
+    scale: float = CM_TO_M,
+) -> None:
+    """Update collision proxy positions and sizes.
+
+    Always repositions every primitive from the current ``skel_state``,
+    regardless of visibility, so the proxies stay in sync with the model.
+    Visibility is a separate concern controlled through viser's scene-tree panel;
+    gating updates on visibility would leave proxies stranded at a stale pose when
+    later revealed through a path that does not re-run this.
+
+    :param collision_handles: Collision primitive handles returned by
+        :func:`add_collision_geometry`.
+    :param character: The character whose collision geometry is visualized.
+    :param skel_state: Skeleton state array of shape ``(n_joints, 8)``.
+    :param scale: Unit conversion factor. Defaults to :data:`CM_TO_M`.
+    :return: None.
+    """
+    if not collision_handles:
+        return
+
+    primitives = character.collision_geometry
+    if len(primitives) != len(collision_handles):
+        raise ValueError(
+            "Collision geometry primitive count does not match existing handles"
+        )
+
+    for primitive_handles, primitive in zip(collision_handles, primitives):
+        if isinstance(primitive_handles, _CollisionCapsuleHandles):
+            _update_collision_capsule(primitive_handles, primitive, skel_state, scale)
+        elif isinstance(primitive_handles, _CollisionEllipsoidHandles):
+            center, quaternion, half_sizes = _ellipsoid_render_state(
+                primitive, skel_state, scale
+            )
+            unit_vertices, _faces = _unit_sphere_mesh()
+            primitive_handles.ellipsoid.position = center
+            primitive_handles.ellipsoid.wxyz = _xyzw_to_wxyz(quaternion)
+            primitive_handles.ellipsoid.vertices = (unit_vertices * half_sizes).astype(
+                np.float32
+            )
+        elif isinstance(primitive_handles, _CollisionBoxHandles):
+            center, quaternion, half_sizes = _box_render_state(
+                primitive, skel_state, scale
+            )
+            primitive_handles.box.position = center
+            primitive_handles.box.wxyz = _xyzw_to_wxyz(quaternion)
+            primitive_handles.box.dimensions = tuple(float(v) for v in 2.0 * half_sizes)
+
+
+def _update_collision_capsule(
+    capsule_handles: _CollisionCapsuleHandles,
+    primitive: Any,
+    skel_state: np.ndarray,
+    scale: float,
+) -> None:
+    start, end, rendered_radius = _capsule_render_segment(primitive, skel_state, scale)
+    direction = end - start
+    height = max(float(np.linalg.norm(direction)), 1e-8)
+
+    capsule_handles.cylinder.position = (start + end) * 0.5
+    capsule_handles.cylinder.wxyz = _wxyz_from_z_axis(direction)
+    capsule_handles.cylinder.height = height
+    capsule_handles.cylinder.radius = rendered_radius
+    capsule_handles.start_sphere.position = start
+    capsule_handles.start_sphere.radius = rendered_radius
+    capsule_handles.end_sphere.position = end
+    capsule_handles.end_sphere.radius = rendered_radius
+
+
+def _collision_primitive_parts(
+    primitive_handles: _CollisionPrimitiveHandles,
+) -> tuple[Any, ...]:
+    if isinstance(primitive_handles, _CollisionCapsuleHandles):
+        return (
+            primitive_handles.cylinder,
+            primitive_handles.start_sphere,
+            primitive_handles.end_sphere,
+        )
+    if isinstance(primitive_handles, _CollisionEllipsoidHandles):
+        return (primitive_handles.ellipsoid,)
+    return (primitive_handles.box,)
+
+
+def _remove_collision_geometry(
+    collision_root_handle: Any | None,
+    collision_handles: list[_CollisionPrimitiveHandles],
+) -> None:
+    # Idempotent: clear the list as we remove so a second call (e.g. accidental
+    # double-remove during cleanup) is a no-op rather than touching freed handles.
+    while collision_handles:
+        primitive_handles = collision_handles.pop()
+        for part in _collision_primitive_parts(primitive_handles):
+            part.remove()
+    if collision_root_handle is not None:
+        collision_root_handle.remove()
 
 
 def add_joints(
@@ -625,17 +1176,83 @@ def update_joints(
     :param scale: Unit conversion factor.  Defaults to :data:`CM_TO_M`.
     """
     joint_names: list[str] = character.skeleton.joint_names
+    positions = skel_state[:, :3] * scale
+    wxyzs = np.empty((skel_state.shape[0], 4), dtype=np.float32)
+    wxyzs[:, 0] = skel_state[:, 6]
+    wxyzs[:, 1:] = skel_state[:, 3:6]
     for i, name in enumerate(joint_names):
         handle = handles.get(name)
         if handle is None:
             continue
-        handle.position = skel_state[i, :3].astype(np.float64) * scale
-        handle.wxyz = _xyzw_to_wxyz(skel_state[i, 3:7])
+        handle.position = positions[i]
+        handle.wxyz = wxyzs[i]
 
     if bones_handle is not None:
-        segments = _build_bone_segments(character, skel_state, scale=scale)
+        segments = _build_bone_segments_from_positions(
+            character, positions.astype(np.float32, copy=False)
+        )
         if segments is not None:
             bones_handle.points = segments
+
+
+def update_joints_transforms(
+    handles: dict[str, Any],
+    bones_handle: Any | None,
+    character: Character,
+    positions: np.ndarray,
+    wxyzs: np.ndarray,
+    bone_segments: np.ndarray | None = None,
+) -> None:
+    """Update joint frames from precomputed scene-space transforms.
+
+    :param handles: The joint handle dict returned by :func:`add_joints`.
+    :param bones_handle: The bones handle returned by :func:`add_joints`.
+    :param character: The character whose skeleton is being updated.
+    :param positions: Joint positions with shape ``(n_joints, 3)`` in scene units.
+    :param wxyzs: Joint orientations with shape ``(n_joints, 4)`` in Viser's
+        ``wxyz`` quaternion order.
+    :param bone_segments: Optional precomputed bone line segments with shape
+        ``(n_bones, 2, 3)`` in scene units.
+    """
+    positions = np.asarray(positions, dtype=np.float32)
+    wxyzs = np.asarray(wxyzs, dtype=np.float32)
+    joint_names: list[str] = character.skeleton.joint_names
+    if positions.shape != (len(joint_names), 3):
+        raise ValueError(
+            "update_joints_transforms() expected positions with shape "
+            f"({len(joint_names)}, 3); got {positions.shape}"
+        )
+    if wxyzs.shape != (len(joint_names), 4):
+        raise ValueError(
+            "update_joints_transforms() expected wxyzs with shape "
+            f"({len(joint_names)}, 4); got {wxyzs.shape}"
+        )
+    segments: np.ndarray | None = None
+    if bone_segments is not None:
+        segments = np.asarray(bone_segments, dtype=np.float32)
+        parent_indices = np.asarray(character.skeleton.joint_parents, dtype=np.intp)
+        n_bones = int(
+            np.count_nonzero(
+                (parent_indices >= 0) & (parent_indices < parent_indices.shape[0])
+            )
+        )
+        if segments.shape != (n_bones, 2, 3):
+            raise ValueError(
+                "update_joints_transforms() expected bone_segments with shape "
+                f"({n_bones}, 2, 3); got {segments.shape}"
+            )
+    elif bones_handle is not None:
+        segments = _build_bone_segments_from_positions(character, positions)
+
+    for i, name in enumerate(joint_names):
+        handle = handles.get(name)
+        if handle is None:
+            continue
+        handle.position = positions[i]
+        handle.wxyz = wxyzs[i]
+
+    if bones_handle is not None and segments is not None:
+        bones_handle.points = segments
 
 
 def add_character(
@@ -650,6 +1267,8 @@ def add_character(
     scale: float = CM_TO_M,
     axes_length: float = 0.05,
     axes_radius: float = 0.002,
+    collision_geometry: bool = False,
+    collision_geometry_visible: bool = True,
 ) -> CharacterHandles:
     """Add a complete character visualization to the viser scene.
 
@@ -658,6 +1277,8 @@ def add_character(
 
     - ``{entity_path}/joints/{name}`` — per-joint coordinate frames
     - ``{entity_path}/mesh`` — posed or skinned mesh
+    - ``{entity_path}/collision_proxies`` — collision capsules, ellipsoids, and
+      boxes, if requested
 
     :param server: The viser server instance.
     :param entity_path: Root scene-graph path for the character.
@@ -670,6 +1291,9 @@ def add_character(
     :param color: RGB color tuple for the mesh.
     :param axes_length: Length of joint axis indicators.
     :param axes_radius: Radius of joint axis indicators.
+    :param collision_geometry: If true, add collision proxy capsules,
+        ellipsoids, and boxes.
+    :param collision_geometry_visible: Initial visibility for collision proxies.
     :return: A :class:`CharacterHandles` for use with :func:`update_character`.
     """
     handles = CharacterHandles(entity_path=entity_path)
@@ -696,6 +1320,19 @@ def add_character(
     elif posed_mesh is not None:
         handles.mesh_handle, handles.wireframe_handle = add_mesh(
             server, f"{entity_path}/mesh", posed_mesh, color=color, scale=scale
+        )
+
+    if collision_geometry:
+        (
+            handles.collision_root_handle,
+            handles.collision_handles,
+        ) = add_collision_geometry(
+            server,
+            f"{entity_path}/collision_proxies",
+            character,
+            skel_state,
+            scale=scale,
+            visible=collision_geometry_visible,
         )
 
     return handles
@@ -738,6 +1375,13 @@ def update_character(
                 handles.mesh_handle, handles.wireframe_handle, posed_mesh, scale=scale
             )
 
+        update_collision_geometry(
+            handles.collision_handles,
+            character,
+            skel_state,
+            scale=scale,
+        )
+
         server.flush()
 
 
@@ -761,11 +1405,17 @@ def remove_character(
         _remove_solid_mesh(handles.mesh_handle)
         if handles.wireframe_handle is not None:
             handles.wireframe_handle.remove()
+        _remove_collision_geometry(
+            handles.collision_root_handle,
+            handles.collision_handles,
+        )
 
     handles.joint_frames.clear()
     handles.bones_handle = None
     handles.mesh_handle = None
     handles.wireframe_handle = None
+    handles.collision_root_handle = None
+    handles.collision_handles.clear()
 
 
 # =============================================================================
@@ -830,57 +1480,6 @@ def add_character_param_sliders(
             slider.on_update(on_change)
         sliders.append(slider)
     return sliders
-
-
-def add_wireframe_toggle(
-    server: viser.ViserServer,
-    handles: CharacterHandles,
-    *,
-    label: str = "Wireframe",
-    initial_value: bool = False,
-) -> Any:
-    """Add a checkbox that toggles between solid and wireframe for *handles*.
-
-    :func:`add_mesh` (and therefore :func:`add_character`) creates both a solid
-    and a wireframe handle; this widget flips their ``.visible`` flags so only
-    one is shown at a time. Skinned mesh handles expose ``.wireframe`` directly,
-    so the widget toggles that property instead of requiring a duplicate mesh.
-    Sets initial visibility/state to match *initial_value*.
-
-    :param server: The viser server instance.
-    :param handles: The character handles whose mesh/wireframe to toggle.
-    :param label: Checkbox label shown in the GUI.
-    :param initial_value: ``True`` shows the wireframe initially, ``False``
-        shows the solid mesh.
-    :return: The viser checkbox handle.
-    """
-    cb = server.gui.add_checkbox(label, initial_value=initial_value)
-    skinned_handles = (
-        _skinned_mesh_handles(handles.mesh_handle)
-        if handles.wireframe_handle is None
-        else []
-    )
-    if skinned_handles:
-        for handle in skinned_handles:
-            handle.visible = True
-            handle.wireframe = initial_value
-    else:
-        _set_solid_mesh_visible(handles.mesh_handle, not initial_value)
-    if handles.wireframe_handle is not None:
-        handles.wireframe_handle.visible = initial_value
-
-    @cb.on_update
-    def _(_: object) -> None:
-        if skinned_handles:
-            for handle in skinned_handles:
-                handle.visible = True
-                handle.wireframe = cb.value
-        else:
-            _set_solid_mesh_visible(handles.mesh_handle, not cb.value)
-        if handles.wireframe_handle is not None:
-            handles.wireframe_handle.visible = cb.value
-
-    return cb
 
 
 class LogPanel:

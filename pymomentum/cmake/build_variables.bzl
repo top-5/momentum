@@ -3,11 +3,27 @@
 # This source code is licensed under the MIT license found in the
 # LICENSE file in the root directory of this source tree.
 
-backend_sources = [
-    "backend/__init__.py",
+backend_common_sources = [
+    "backend/selection.py",
+]
+
+backend_torch_core_sources = [
+    "backend/skel_state_torch.py",
+    "backend/torch_quaternion.py",
+]
+
+backend_torch_sources = [
     "backend/skel_state_backend.py",
     "backend/trs_backend.py",
     "backend/utils.py",
+]
+
+backend_triton_sources = [
+    "backend/triton_common.py",
+    "backend/triton_fk.py",
+    "backend/triton_quaternion.py",
+    "backend/triton_skel_state.py",
+    "backend/triton_skinning.py",
 ]
 
 python_utility_public_headers = [
@@ -138,6 +154,7 @@ geometry_public_headers = [
     "geometry/sdf_collider_pybind.h",
     "geometry/skeleton_pybind.h",
     "geometry/skin_weights_pybind.h",
+    "geometry/support_contacts_pybind.h",
     "geometry/texture_classification.h",
 ]
 
@@ -164,6 +181,7 @@ geometry_sources = [
     "geometry/sdf_collider_pybind.cpp",
     "geometry/skeleton_pybind.cpp",
     "geometry/skin_weights_pybind.cpp",
+    "geometry/support_contacts_pybind.cpp",
     "geometry/texture_classification.cpp",
 ]
 
@@ -256,6 +274,10 @@ character_manager_sources = [
     "character_manager/character_manager_pybind.cpp",
 ]
 
+renderer_cuda_sources = [
+    "renderer/cuda_rasterizer_pybind.cpp",
+]
+
 renderer_public_headers = [
     "renderer/mesh_processing.h",
     "renderer/momentum_render.h",
@@ -270,6 +292,10 @@ renderer_sources = [
     "renderer/rasterizer_primitives.cpp",
     "renderer/renderer_pybind.cpp",
     "renderer/software_rasterizer.cpp",
+]
+
+torch_renderer_sources = [
+    "torch/renderer.py",
 ]
 
 axel_public_headers = [

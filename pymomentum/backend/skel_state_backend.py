@@ -34,11 +34,14 @@ Related Modules:
 from typing import List, Tuple
 
 import torch as th
-from pymomentum import quaternion, skel_state, trs
+from pymomentum import trs
+from pymomentum.backend import (
+    skel_state_torch as skel_state,
+    torch_quaternion as quaternion,
+)
 from pymomentum.backend.trs_backend import unpose_from_global_joint_state
 
 
-@th.jit.script
 def local_skel_state_from_joint_params(
     joint_params: th.Tensor,
     joint_offset: th.Tensor,
@@ -56,19 +59,18 @@ def local_skel_state_from_joint_params(
     - Rotation: euler_xyz angles -> quaternion, composed with joint pre-rotation
     - Scale: log2(scale) -> linear scale via exp2() transformation
 
-    Args:
-        joint_params: Joint parameters, shape (batch_size, num_joints, 7).
-            Each joint has [tx, ty, tz, euler_x, euler_y, euler_z, log2_scale] parameters.
-        joint_offset: Per-joint translation offset, shape (num_joints, 3).
-            Static offset applied to each joint's local translation.
-        joint_quat_rotation: Per-joint rotation offset as quaternions, shape (num_joints, 4).
-            Static rotation [qx, qy, qz, qw] applied to each joint's local rotation.
+    :param joint_params: Joint parameters, shape (batch_size, num_joints, 7).
+        Each joint has [tx, ty, tz, euler_x, euler_y, euler_z, log2_scale] parameters.
+    :param joint_offset: Per-joint translation offset, shape (num_joints, 3).
+        Static offset applied to each joint's local translation.
+    :param joint_quat_rotation: Per-joint rotation offset as quaternions, shape (num_joints, 4).
+        Static rotation [qx, qy, qz, qw] applied to each joint's local rotation.
 
-    Returns:
-        local_skel_state: Local skeleton state, shape (batch_size, num_joints, 8).
-            Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
+    :return: Local skeleton state, shape (batch_size, num_joints, 8).
+        Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
 
-    Note:
+    .. note::
+
         The quaternion format follows [qx, qy, qz, qw] convention (vector-first).
         Scale values are exponentiated from log2 space to linear space.
     """
@@ -82,7 +84,6 @@ def local_skel_state_from_joint_params(
     return th.cat([t, q, s], dim=-1)
 
 
-@th.jit.script
 def global_skel_state_from_local_skel_state_impl(
     local_skel_state: th.Tensor,
     prefix_mul_indices: List[th.Tensor],
@@ -102,7 +103,8 @@ def global_skel_state_from_local_skel_state_impl(
     - scale (1D): uniform scale factor [s]
 
     Forward Kinematics Algorithm:
-    For each joint j with parent p in the kinematic hierarchy:
+    For each joint j with parent p in the kinematic hierarchy::
+
         global_state_j = global_state_p ⊙ local_state_j
 
     Where ⊙ represents similarity transformation composition:
@@ -110,33 +112,35 @@ def global_skel_state_from_local_skel_state_impl(
     - q_global = quaternion_multiply(q_parent, q_local)
     - s_global = s_parent * s_local
 
-    Args:
-        local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8).
-            Each joint state contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs that define
-            the traversal order for the kinematic tree. This ordering enables efficient
-            parallel computation while respecting parent-child dependencies.
-        save_intermediate_results: If True, saves intermediate joint states during the
-            forward pass for use in backpropagation. Set to False for inference-only
-            computations to reduce memory usage.
-        use_double_precision: If True, performs computations in float64 for improved
-            numerical stability. Recommended for deep kinematic chains to minimize
-            accumulated floating-point errors.
+    :param local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8).
+        Each joint state contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs that define
+        the traversal order for the kinematic tree. This ordering enables efficient
+        parallel computation while respecting parent-child dependencies.
+    :param save_intermediate_results: If True, saves intermediate joint states during the
+        forward pass for use in backpropagation. Set to False for inference-only
+        computations to reduce memory usage.
+    :param use_double_precision: If True, performs computations in float64 for improved
+        numerical stability. Recommended for deep kinematic chains to minimize
+        accumulated floating-point errors.
 
-    Returns:
-        global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
-            Each joint contains the composed transformation from root to that joint.
-        intermediate_results: List of intermediate joint states from the forward pass.
-            Required for efficient gradient computation during backpropagation.
-            Empty if save_intermediate_results=False.
+    :return: A tuple ``(global_skel_state, intermediate_results)``:
 
-    Note:
-        This function is JIT-compiled for performance. The prefix multiplication approach
-        allows vectorized batch computation while maintaining kinematic chain dependencies.
+        - ``global_skel_state``: Global joint transformations, shape (batch_size, num_joints, 8).
+          Each joint contains the composed transformation from root to that joint.
+        - ``intermediate_results``: List of intermediate joint states from the forward pass.
+          Required for efficient gradient computation during backpropagation.
+          Empty if save_intermediate_results=False.
 
-    See Also:
-        :func:`global_skel_state_from_local_skel_state`: User-facing wrapper function
-        :func:`local_skel_state_from_joint_params`: Convert joint parameters to local states
+    .. note::
+
+        The prefix multiplication approach allows vectorized batch computation while
+        maintaining kinematic chain dependencies.
+
+    .. seealso::
+
+        - :func:`global_skel_state_from_local_skel_state`: User-facing wrapper function
+        - :func:`local_skel_state_from_joint_params`: Convert joint parameters to local states
     """
     dtype = local_skel_state.dtype
     intermediate_results: List[th.Tensor] = []
@@ -172,18 +176,19 @@ def global_skel_state_from_local_skel_state_no_grad(
     that explicitly disables gradient computation using torch.no_grad(). Useful for
     inference-only forward passes to reduce memory usage.
 
-    Args:
-        local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8)
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs
-        save_intermediate_results: Whether to save intermediate states for backprop
-        use_double_precision: Whether to use float64 for numerical stability
+    :param local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8)
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs
+    :param save_intermediate_results: Whether to save intermediate states for backprop
+    :param use_double_precision: Whether to use float64 for numerical stability
 
-    Returns:
-        global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8)
-        intermediate_results: List of intermediate joint states from forward pass
+    :return: A tuple ``(global_skel_state, intermediate_results)``:
 
-    See Also:
-        :func:`global_skel_state_from_local_skel_state_impl`: Implementation function
+        - ``global_skel_state``: Global joint transformations, shape (batch_size, num_joints, 8)
+        - ``intermediate_results``: List of intermediate joint states from forward pass
+
+    .. seealso::
+
+        - :func:`global_skel_state_from_local_skel_state_impl`: Implementation function
     """
     with th.no_grad():
         outputs = global_skel_state_from_local_skel_state_impl(
@@ -195,7 +200,6 @@ def global_skel_state_from_local_skel_state_no_grad(
     return outputs
 
 
-# @th.jit.script
 def global_skel_state_from_local_skel_state_backprop(
     global_skel_state: th.Tensor,
     grad_global_skel_state: th.Tensor,
@@ -221,28 +225,28 @@ def global_skel_state_from_local_skel_state_backprop(
     Where the Jacobian ∂global_j/∂local_j depends on the parent's global state
     and is computed using the chain rule through similarity transformation composition.
 
-    Args:
-        global_skel_state: Global joint states from forward pass, shape (batch_size, num_joints, 8).
-            These states are modified in-place during backpropagation.
-        grad_global_skel_state: Gradients w.r.t. global joint states, shape (batch_size, num_joints, 8).
-            Input gradients from downstream computations (e.g., skinning loss).
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs that defined
-            the forward pass traversal order. Backprop processes these in reverse.
-        intermediate_results: List of intermediate joint states saved during forward pass.
-            Required to compute accurate gradients without numerical drift.
-        use_double_precision: If True, performs computations in float64 for numerical stability.
-            Recommended for deep kinematic chains and precise gradient computation.
+    :param global_skel_state: Global joint states from forward pass, shape (batch_size, num_joints, 8).
+        These states are modified in-place during backpropagation.
+    :param grad_global_skel_state: Gradients w.r.t. global joint states, shape (batch_size, num_joints, 8).
+        Input gradients from downstream computations (e.g., skinning loss).
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs that defined
+        the forward pass traversal order. Backprop processes these in reverse.
+    :param intermediate_results: List of intermediate joint states saved during forward pass.
+        Required to compute accurate gradients without numerical drift.
+    :param use_double_precision: If True, performs computations in float64 for numerical stability.
+        Recommended for deep kinematic chains and precise gradient computation.
 
-    Returns:
-        grad_local_skel_state: Gradients w.r.t. local joint states, shape (batch_size, num_joints, 8).
-            These gradients can be used to update joint parameters via optimization.
+    :return: Gradients w.r.t. local joint states, shape (batch_size, num_joints, 8).
+        These gradients can be used to update joint parameters via optimization.
 
-    Note:
+    .. note::
+
         This function processes the kinematic chain in reverse order of the forward pass,
         accumulating gradients from children to parents while reconstructing intermediate states.
 
-    See Also:
-        :func:`global_skel_state_from_local_skel_state_impl`: Forward pass implementation
+    .. seealso::
+
+        - :func:`global_skel_state_from_local_skel_state_impl`: Forward pass implementation
     """
     dtype = global_skel_state.dtype
     if use_double_precision:
@@ -308,20 +312,21 @@ class GlobalSkelStateFromLocalSkelStateJIT(th.autograd.Function):
     def forward(
         local_skel_state: th.Tensor,
         prefix_mul_indices: List[th.Tensor],
+        use_double_precision: bool = True,
     ) -> Tuple[th.Tensor, List[th.Tensor]]:
         """
         Compute forward pass for differentiable forward kinematics.
 
-        Args:
-            local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8)
-            prefix_mul_indices: List of [child_index, parent_index] tensor pairs
+        :param local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8)
+        :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs
+        :param use_double_precision: If True, compute in float64 for numerical stability.
 
-        Returns:
-            Tuple of (global_skel_state, intermediate_results)
+        :return: Tuple of (global_skel_state, intermediate_results)
         """
         return global_skel_state_from_local_skel_state_no_grad(
             local_skel_state,
             prefix_mul_indices,
+            use_double_precision=use_double_precision,
         )
 
     @staticmethod
@@ -331,14 +336,14 @@ class GlobalSkelStateFromLocalSkelStateJIT(th.autograd.Function):
         """
         Save context for backward pass.
 
-        Args:
-            ctx: Context object for saving tensors and data
-            inputs: Tuple of (local_skel_state, prefix_mul_indices)
-            outputs: Tuple of (global_skel_state, intermediate_results)
+        :param ctx: Context object for saving tensors and data
+        :param inputs: Tuple of (local_skel_state, prefix_mul_indices, use_double_precision)
+        :param outputs: Tuple of (global_skel_state, intermediate_results)
         """
         (
             _,
             prefix_mul_indices,
+            use_double_precision,
         ) = inputs
         (
             global_skel_state,
@@ -348,6 +353,7 @@ class GlobalSkelStateFromLocalSkelStateJIT(th.autograd.Function):
         ctx.save_for_backward(global_skel_state.clone())
         ctx.intermediate_results = intermediate_results
         ctx.prefix_mul_indices = prefix_mul_indices
+        ctx.use_double_precision = use_double_precision
 
     @staticmethod
     # pyre-ignore[14]
@@ -357,6 +363,15 @@ class GlobalSkelStateFromLocalSkelStateJIT(th.autograd.Function):
         grad_global_skel_state: th.Tensor,
         _0,
     ) -> Tuple[th.Tensor, None]:
+        """Backward pass: propagate gradients from global to local skeleton states.
+
+        :param ctx: Autograd context holding the forward pass results.
+        :param grad_global_skel_state: Gradient with respect to the global skeleton states.
+        :param _0: Unused gradient with respect to the intermediate results.
+
+        :return: The gradient with respect to the local skeleton states, followed by ``None`` for the
+            non-differentiable inputs.
+        """
         (global_skel_state,) = ctx.saved_tensors
 
         intermediate_results = ctx.intermediate_results
@@ -367,13 +382,15 @@ class GlobalSkelStateFromLocalSkelStateJIT(th.autograd.Function):
             grad_global_skel_state,
             prefix_mul_indices,
             intermediate_results,
+            use_double_precision=ctx.use_double_precision,
         )
-        return grad_local_state, None
+        return grad_local_state, None, None
 
 
 def global_skel_state_from_local_skel_state(
     local_skel_state: th.Tensor,
     prefix_mul_indices: List[th.Tensor],
+    use_double_precision: bool = True,
 ) -> th.Tensor:
     """
     Compute global skeleton state from local joint transformations (user-facing wrapper).
@@ -381,40 +398,45 @@ def global_skel_state_from_local_skel_state(
     This is the main entry point for forward kinematics using skeleton states. It automatically
     selects between JIT-compiled and autograd-enabled implementations based on the execution context.
 
-    Args:
-        local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8).
-                         Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
-        prefix_mul_indices: List of [child_index, parent_index] tensor pairs defining
-                           the kinematic hierarchy traversal order.
+    :param local_skel_state: Local joint transformations, shape (batch_size, num_joints, 8).
+        Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
+    :param prefix_mul_indices: List of [child_index, parent_index] tensor pairs defining
+        the kinematic hierarchy traversal order.
+    :param use_double_precision: If True (default), performs computations in float64 for improved
+        numerical stability. Set to False for better GPU performance when
+        float32 accuracy is sufficient.
 
-    Returns:
-        global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
-                          Each joint contains the composed transformation from root to that joint.
+    :return: Global joint transformations, shape (batch_size, num_joints, 8).
+        Each joint contains the composed transformation from root to that joint.
 
-    Note:
+    .. note::
+
         When called within torch.jit.script or torch.jit.trace context, uses the JIT-compiled
         implementation for maximum performance. Otherwise, uses the autograd-enabled version
         for gradient computation.
 
-    See Also:
-        :func:`global_skel_state_from_local_skel_state_impl`: JIT implementation
-        :func:`local_skel_state_from_joint_params`: Convert joint parameters to local states
+    .. seealso::
+
+        - :func:`global_skel_state_from_local_skel_state_impl`: JIT implementation
+        - :func:`local_skel_state_from_joint_params`: Convert joint parameters to local states
     """
 
     if th.jit.is_tracing() or th.jit.is_scripting():
         global_skel_state, _ = global_skel_state_from_local_skel_state_impl(
-            local_skel_state, prefix_mul_indices
+            local_skel_state,
+            prefix_mul_indices,
+            use_double_precision=use_double_precision,
         )
         return global_skel_state
     else:
         global_skel_state, _ = GlobalSkelStateFromLocalSkelStateJIT.apply(
             local_skel_state,
             prefix_mul_indices,
+            use_double_precision,
         )
         return global_skel_state
 
 
-@th.jit.script
 def skin_points_from_skel_state(
     template: th.Tensor,
     global_skel_state: th.Tensor,
@@ -431,7 +453,8 @@ def skin_points_from_skel_state(
     position computed as a weighted average of joint-transformed positions.
 
     Linear Blend Skinning Formula:
-    For each vertex v_i with position p_i in template:
+    For each vertex v_i with position p_i in template::
+
         skinned_p_i = Σ_j w_ij * T_j * (T_bind_j^(-1) * p_i)
 
     Where:
@@ -443,31 +466,31 @@ def skin_points_from_skel_state(
     The inverse bind pose transformation removes the original joint influence before
     applying the current joint transformation.
 
-    Args:
-        template: Template vertex positions, shape (batch_size, num_vertices, 3).
-            These are the rest pose positions before deformation.
-        global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
-            Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
-        binded_skel_state_inv: Inverse bind pose transformations, shape (num_joints, 8).
-            Static transformations that represent the joint configuration during binding.
-        skin_indices_flattened: Joint indices for skinning, shape (num_influences,).
-            Flattened list of joint indices that influence vertices.
-        skin_weights_flattened: Skinning weights, shape (num_influences,).
-            Corresponding weights for each joint influence (normalized per vertex).
-        vert_indices_flattened: Vertex indices for skinning, shape (num_influences,).
-            Flattened list of vertex indices corresponding to joint influences.
+    :param template: Template vertex positions, shape (batch_size, num_vertices, 3).
+        These are the rest pose positions before deformation.
+    :param global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
+        Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
+    :param binded_skel_state_inv: Inverse bind pose transformations, shape (num_joints, 8).
+        Static transformations that represent the joint configuration during binding.
+    :param skin_indices_flattened: Joint indices for skinning, shape (num_influences,).
+        Flattened list of joint indices that influence vertices.
+    :param skin_weights_flattened: Skinning weights, shape (num_influences,).
+        Corresponding weights for each joint influence (normalized per vertex).
+    :param vert_indices_flattened: Vertex indices for skinning, shape (num_influences,).
+        Flattened list of vertex indices corresponding to joint influences.
 
-    Returns:
-        skinned_points: Deformed vertex positions, shape (batch_size, num_vertices, 3).
-            Points transformed according to current joint poses and skinning weights.
+    :return: Deformed vertex positions, shape (batch_size, num_vertices, 3).
+        Points transformed according to current joint poses and skinning weights.
 
-    Note:
-        This function is JIT-compiled for performance. The flattened indices allow
-        efficient vectorized computation of skinning influences across all vertices.
+    .. note::
 
-    See Also:
-        :func:`skin_oriented_points_from_skel_state`: Skinning for oriented points (gaussians)
-        :func:`global_skel_state_from_local_skel_state`: Forward kinematics for joint states
+        The flattened indices allow efficient vectorized computation of skinning
+        influences across all vertices.
+
+    .. seealso::
+
+        - :func:`skin_oriented_points_from_skel_state`: Skinning for oriented points (gaussians)
+        - :func:`global_skel_state_from_local_skel_state`: Forward kinematics for joint states
     """
     assert template.shape[-1] == 3
     while template.ndim < global_skel_state.ndim:
@@ -495,7 +518,54 @@ def skin_points_from_skel_state(
     return skinned
 
 
-@th.jit.script
+def skin_points_from_skel_state_assume_normalized(
+    template: th.Tensor,
+    global_skel_state: th.Tensor,
+    binded_skel_state_inv: th.Tensor,
+    skin_indices_flattened: th.Tensor,
+    skin_weights_flattened: th.Tensor,
+    vert_indices_flattened: th.Tensor,
+) -> th.Tensor:
+    """Apply linear blend skinning, assuming the skeleton state quaternions are already normalized.
+
+    Same as :func:`skin_points_from_skel_state` but skips quaternion normalization, which saves
+    work when the caller has already normalized the skeleton states.
+
+    :param template: Rest-pose points, shape ``(..., num_vertices, 3)``.
+    :param global_skel_state: Global joint states with normalized quaternions, shape ``(..., num_joints, 8)``.
+    :param binded_skel_state_inv: Inverse bind pose joint states, shape ``(num_joints, 8)``.
+    :param skin_indices_flattened: Flattened joint index of each skinning influence.
+    :param skin_weights_flattened: Flattened weight of each skinning influence.
+    :param vert_indices_flattened: Flattened vertex index of each skinning influence.
+
+    :return: Skinned points, shape ``(..., num_vertices, 3)``.
+    """
+    assert template.shape[-1] == 3
+    while template.ndim < global_skel_state.ndim:
+        template = template.unsqueeze(0)
+
+    template = template.expand(
+        list(global_skel_state.shape[:-2]) + list(template.shape[-2:])
+    )
+
+    joint_state = skel_state.multiply_assume_normalized(
+        global_skel_state,
+        binded_skel_state_inv,
+    )
+
+    skinned = th.zeros_like(template)
+    skinned = skinned.index_add(
+        -2,
+        vert_indices_flattened,
+        skel_state.transform_points_assume_normalized(
+            th.index_select(joint_state, -2, skin_indices_flattened),
+            th.index_select(template, -2, vert_indices_flattened),
+        )
+        * skin_weights_flattened[None, :, None],
+    )
+    return skinned
+
+
 def skin_oriented_points_from_skel_state(
     means: th.Tensor,
     quaternions: th.Tensor,
@@ -516,36 +586,38 @@ def skin_oriented_points_from_skel_state(
     back to quaternions. This is different from spherical linear interpolation (SLERP) but
     provides smoother blending for skinning applications.
 
-    Args:
-        means: Point positions, shape (batch_size, num_points, 3).
-            Center positions of the oriented points (e.g., Gaussian means).
-        quaternions: Point orientations, shape (batch_size, num_points, 4).
-            Orientations as quaternions in [qx, qy, qz, qw] format.
-        global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
-            Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
-        binded_skel_state_inv: Inverse bind pose transformations, shape (num_joints, 8).
-            Static transformations representing the joint configuration during binding.
-        skin_indices_flattened: Joint indices for skinning, shape (num_influences,).
-            Flattened list of joint indices that influence points.
-        skin_weights_flattened: Skinning weights, shape (num_influences,).
-            Corresponding weights for each joint influence (normalized per point).
-        vert_indices_flattened: Point indices for skinning, shape (num_influences,).
-            Flattened list of point indices corresponding to joint influences.
+    :param means: Point positions, shape (batch_size, num_points, 3).
+        Center positions of the oriented points (e.g., Gaussian means).
+    :param quaternions: Point orientations, shape (batch_size, num_points, 4).
+        Orientations as quaternions in [qx, qy, qz, qw] format.
+    :param global_skel_state: Global joint transformations, shape (batch_size, num_joints, 8).
+        Each joint contains [tx, ty, tz, qx, qy, qz, qw, s] parameters.
+    :param binded_skel_state_inv: Inverse bind pose transformations, shape (num_joints, 8).
+        Static transformations representing the joint configuration during binding.
+    :param skin_indices_flattened: Joint indices for skinning, shape (num_influences,).
+        Flattened list of joint indices that influence points.
+    :param skin_weights_flattened: Skinning weights, shape (num_influences,).
+        Corresponding weights for each joint influence (normalized per point).
+    :param vert_indices_flattened: Point indices for skinning, shape (num_influences,).
+        Flattened list of point indices corresponding to joint influences.
 
-    Returns:
-        skinned_means: Deformed point positions, shape (batch_size, num_points, 3).
-            Transformed positions according to current joint poses and skinning weights.
-        skinned_quaternions: Blended point orientations, shape (batch_size, num_points, 4).
-            Orientations blended using rotation matrix interpolation and converted back to quaternions.
+    :return: A tuple ``(skinned_means, skinned_quaternions)``:
 
-    Note:
+        - ``skinned_means``: Deformed point positions, shape (batch_size, num_points, 3).
+          Transformed positions according to current joint poses and skinning weights.
+        - ``skinned_quaternions``: Blended point orientations, shape (batch_size, num_points, 4).
+          Orientations blended using rotation matrix interpolation and converted back to quaternions.
+
+    .. note::
+
         This function is commonly used for Gaussian splatting applications where each
         Gaussian has both a mean position and orientation that need to be skinned.
         The rotation blending uses linear interpolation in matrix space for stability.
 
-    See Also:
-        :func:`skin_points_from_skel_state`: Standard LBS for points without orientation
-        :func:`global_skel_state_from_local_skel_state`: Forward kinematics for joint states
+    .. seealso::
+
+        - :func:`skin_points_from_skel_state`: Standard LBS for points without orientation
+        - :func:`global_skel_state_from_local_skel_state`: Forward kinematics for joint states
     """
     assert means.shape[-1] == 3
     assert quaternions.shape[-1] == 4
@@ -604,14 +676,13 @@ def unpose_from_momentum_global_joint_state(
     The inverse function of skinning().
     WARNING: the precision is low...
 
-    Args:
-        verts: [batch_size, num_verts, 3]
-        global_joint_state (th.Tensor): (B, J, 8)
-        binded_joint_state (th.Tensor): (J, 8)
-        skin_indices_flattened: (N, ) LBS skinning nbr joint indices
-        skin_weights_flattened: (N, ) LBS skinning nbr joint weights
-        vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
-        with_high_precision: if True, use high precision solver (LDLT), but requires a cuda device sync
+    :param verts: [batch_size, num_verts, 3]
+    :param global_joint_state: (B, J, 8)
+    :param binded_joint_state_inv: (J, 8) Inverse bind pose joint states
+    :param skin_indices_flattened: (N, ) LBS skinning nbr joint indices
+    :param skin_weights_flattened: (N, ) LBS skinning nbr joint weights
+    :param vert_indices_flattened: (N, ) LBS skinning nbr corresponding vertex indices
+    :param with_high_precision: if True, use high precision solver (LDLT), but requires a cuda device sync
     """
     t, r, s = trs.from_skeleton_state(global_joint_state)
     t0, r0, _ = trs.from_skeleton_state(binded_joint_state_inv)

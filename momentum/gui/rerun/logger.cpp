@@ -14,6 +14,7 @@
 #include "momentum/character/locator.h"
 #include "momentum/character/locator_state.h"
 #include "momentum/character/marker.h"
+#include "momentum/common/exception.h"
 #include "momentum/gui/rerun/eigen_adapters.h"
 #include "momentum/gui/rerun/rerun_compat.h"
 #include "momentum/math/mesh.h"
@@ -45,6 +46,63 @@ rerun::HalfSize3D toRerunHalfSizes3D(const Eigen::MatrixBase<Derived>& vec3) {
 }
 
 } // namespace
+
+namespace detail {
+
+CollisionEllipsoidLogData makeCollisionEllipsoidLogData(
+    const CollisionGeometry& collisionGeometry,
+    const SkeletonState& skeletonState) {
+  CollisionEllipsoidLogData data;
+  data.centers.reserve(collisionGeometry.size());
+  data.halfSizes.reserve(collisionGeometry.size());
+  data.quaternions.reserve(collisionGeometry.size());
+
+  for (const auto& cg : collisionGeometry) {
+    if (cg.type != CollisionPrimitiveType::Ellipsoid) {
+      continue;
+    }
+
+    const Transform parentTransform = (cg.parent == kInvalidIndex)
+        ? Transform()
+        : skeletonState.jointState.at(cg.parent).transform;
+    const Transform tf = parentTransform * cg.transformation;
+
+    data.centers.push_back(tf.translation);
+    // Radii are scaled by the parent joint scale only (matches CollisionGeometryStateT::update).
+    data.halfSizes.emplace_back(cg.ellipsoidRadii * parentTransform.scale);
+    data.quaternions.push_back(tf.rotation);
+  }
+
+  return data;
+}
+
+CollisionBoxLogData makeCollisionBoxLogData(
+    const CollisionGeometry& collisionGeometry,
+    const SkeletonState& skeletonState) {
+  CollisionBoxLogData data;
+  data.centers.reserve(collisionGeometry.size());
+  data.halfSizes.reserve(collisionGeometry.size());
+  data.quaternions.reserve(collisionGeometry.size());
+
+  for (const auto& cg : collisionGeometry) {
+    if (cg.type != CollisionPrimitiveType::Box) {
+      continue;
+    }
+
+    const Transform parentTransform = (cg.parent == kInvalidIndex)
+        ? Transform()
+        : skeletonState.jointState.at(cg.parent).transform;
+    const Transform tf = parentTransform * cg.transformation;
+
+    data.centers.push_back(tf.translation);
+    data.halfSizes.emplace_back(cg.boxHalfExtents * parentTransform.scale);
+    data.quaternions.push_back(tf.rotation);
+  }
+
+  return data;
+}
+
+} // namespace detail
 
 void logMesh(
     const rerun::RecordingStream& rec,
@@ -91,10 +149,8 @@ void logJoints(
         rec,
         streamName + "/" + names[iJoint],
         rerun::Transform3D()
-            .with_mat3x3(
-                rerun::datatypes::Mat3x3(jointStates[iJoint].transform.toRotationMatrix().data()))
-            .with_translation(
-                rerun::datatypes::Vec3D(jointStates[iJoint].transform.translation.data()))
+            .with_mat3x3(rerun::Mat3x3(jointStates[iJoint].transform.toRotationMatrix().data()))
+            .with_translation(rerun::Vec3D(jointStates[iJoint].transform.translation.data()))
 #if !defined(RERUN_VERSION_GE) || !RERUN_VERSION_GE(0, 24, 0)
             .with_axis_length(rerun::components::AxisLength(10))
 #endif
@@ -349,7 +405,7 @@ void logJointParamsColumns(
     const std::string& worldPrefix,
     const std::string& posePrefix,
     std::span<const std::string> names,
-    const Eigen::MatrixXf& allJointParams,
+    const Eigen::Ref<const Eigen::MatrixXf>& allJointParams,
     std::span<const int64_t> frameIndices,
     std::span<const double> times) {
   const auto nFrames = static_cast<size_t>(allJointParams.cols());
@@ -411,8 +467,7 @@ void logBvh(
   for (size_t i = 0; i < n; ++i) {
     auto& aabb = aabbs[i];
     aabb.id = static_cast<axel::Index>(i);
-    updateAabb(
-        aabb, collisionState.origin[i], collisionState.direction[i], collisionState.radius[i]);
+    updateAabb(aabb, collisionState, i);
   }
 
   // Construct BVH
@@ -445,40 +500,97 @@ void logCollisionGeometry(
     const std::string& streamName,
     const CollisionGeometry& collisionGeometry,
     const SkeletonState& skeletonState) {
-  // TODO: update collision geometry representation from box to capsule
+  std::vector<rerun::Position3D> capsuleTranslations;
+  std::vector<rerun::Quaternion> capsuleQuaternions;
+  std::vector<float> capsuleLengths;
+  std::vector<float> capsuleRadii;
 
-  std::vector<rerun::Position3D> translations;
-  std::vector<rerun::Quaternion> quaternions;
-  std::vector<float> lengths;
-  std::vector<float> radii;
-
-  translations.reserve(collisionGeometry.size());
-  quaternions.reserve(collisionGeometry.size());
-  lengths.reserve(collisionGeometry.size());
-  radii.reserve(collisionGeometry.size());
+  capsuleTranslations.reserve(collisionGeometry.size());
+  capsuleQuaternions.reserve(collisionGeometry.size());
+  capsuleLengths.reserve(collisionGeometry.size());
+  capsuleRadii.reserve(collisionGeometry.size());
 
   for (const auto& cg : collisionGeometry) {
-    const auto& js = skeletonState.jointState.at(cg.parent);
+    if (cg.type != CollisionPrimitiveType::TaperedCapsule) {
+      continue;
+    }
+    const Transform parentTransform = (cg.parent == kInvalidIndex)
+        ? Transform()
+        : skeletonState.jointState.at(cg.parent).transform;
+    const Transform tf = parentTransform * cg.transformation;
 
-    const Transform tf = js.transform * cg.transformation;
     const Quaternionf& q = tf.rotation * Eigen::AngleAxisf(0.5f * pi(), Vector3f::UnitY());
-
-    translations.push_back(toRerunPosition3D(tf.translation));
-    quaternions.emplace_back(rerun::Quaternion::from_xyzw(q.x(), q.y(), q.z(), q.w()));
-    lengths.emplace_back(cg.length);
+    capsuleTranslations.push_back(toRerunPosition3D(tf.translation));
+    capsuleQuaternions.emplace_back(rerun::Quaternion::from_xyzw(q.x(), q.y(), q.z(), q.w()));
+    // Match CollisionGeometryStateT::update: length runs along the composed-transform
+    // X axis (scaled by the full transform scale), radius is scaled by the parent joint
+    // scale only.
+    capsuleLengths.emplace_back(cg.length * tf.scale);
     // TODO: Rerun doesn't support capsules with different radii (i.e. tapered capsule) yet
-    radii.emplace_back(cg.radius.maxCoeff());
+    capsuleRadii.emplace_back(cg.radius.maxCoeff() * parentTransform.scale);
   }
 
-  // TODO: make radius and color configurable
-  safeLog(
-      rec,
-      streamName,
-      rerun::Capsules3D::from_lengths_and_radii(lengths, radii)
-          .with_translations(translations)
-          .with_quaternions(quaternions)
-          .with_colors(rerun::Color(128, 64, 64)));
-  // TODO: Switch to wireframe once available in Rerun
+  if (!capsuleLengths.empty()) {
+    safeLog(
+        rec,
+        streamName + "/capsules",
+        rerun::Capsules3D::from_lengths_and_radii(capsuleLengths, capsuleRadii)
+            .with_translations(capsuleTranslations)
+            .with_quaternions(capsuleQuaternions)
+            .with_colors(rerun::Color(128, 64, 64))
+            .with_fill_mode(rerun::FillMode::Solid));
+  }
+
+  const auto ellipsoidLogData =
+      detail::makeCollisionEllipsoidLogData(collisionGeometry, skeletonState);
+  if (!ellipsoidLogData.halfSizes.empty()) {
+    std::vector<rerun::Position3D> ellipsoidCenters;
+    std::vector<rerun::HalfSize3D> ellipsoidHalfSizes;
+    std::vector<rerun::Quaternion> ellipsoidQuaternions;
+    ellipsoidCenters.reserve(ellipsoidLogData.centers.size());
+    ellipsoidHalfSizes.reserve(ellipsoidLogData.halfSizes.size());
+    ellipsoidQuaternions.reserve(ellipsoidLogData.quaternions.size());
+
+    for (size_t i = 0; i < ellipsoidLogData.halfSizes.size(); ++i) {
+      const Quaternionf& q = ellipsoidLogData.quaternions[i];
+      ellipsoidCenters.push_back(toRerunPosition3D(ellipsoidLogData.centers[i]));
+      ellipsoidHalfSizes.push_back(toRerunHalfSizes3D(ellipsoidLogData.halfSizes[i]));
+      ellipsoidQuaternions.emplace_back(rerun::Quaternion::from_xyzw(q.x(), q.y(), q.z(), q.w()));
+    }
+
+    safeLog(
+        rec,
+        streamName + "/ellipsoids",
+        rerun::Ellipsoids3D::from_centers_and_half_sizes(ellipsoidCenters, ellipsoidHalfSizes)
+            .with_quaternions(ellipsoidQuaternions)
+            .with_colors(rerun::Color(128, 64, 64))
+            .with_fill_mode(rerun::FillMode::Solid));
+  }
+
+  const auto boxLogData = detail::makeCollisionBoxLogData(collisionGeometry, skeletonState);
+  if (!boxLogData.halfSizes.empty()) {
+    std::vector<rerun::Position3D> boxCenters;
+    std::vector<rerun::HalfSize3D> boxHalfSizes;
+    std::vector<rerun::Quaternion> boxQuaternions;
+    boxCenters.reserve(boxLogData.centers.size());
+    boxHalfSizes.reserve(boxLogData.halfSizes.size());
+    boxQuaternions.reserve(boxLogData.quaternions.size());
+
+    for (size_t i = 0; i < boxLogData.halfSizes.size(); ++i) {
+      const Quaternionf& q = boxLogData.quaternions[i];
+      boxCenters.push_back(toRerunPosition3D(boxLogData.centers[i]));
+      boxHalfSizes.push_back(toRerunHalfSizes3D(boxLogData.halfSizes[i]));
+      boxQuaternions.emplace_back(rerun::Quaternion::from_xyzw(q.x(), q.y(), q.z(), q.w()));
+    }
+
+    safeLog(
+        rec,
+        streamName + "/boxes",
+        rerun::Boxes3D::from_centers_and_half_sizes(boxCenters, boxHalfSizes)
+            .with_quaternions(boxQuaternions)
+            .with_colors(rerun::Color(128, 64, 64))
+            .with_fill_mode(rerun::FillMode::Solid));
+  }
 
   logBvh(rec, streamName + "/bvh", collisionGeometry, skeletonState);
 }
@@ -503,6 +615,42 @@ void logCharacter(
     logCollisionGeometry(
         rec, charStreamName + "/collision_geometry", *collision, characterState.skeletonState);
   }
+}
+
+void JointParamsRecorder::add(int64_t frameIndex, double time, const Eigen::VectorXf& jointParams) {
+  if (frameIndices_.empty()) {
+    numJointParameters_ = jointParams.size();
+  }
+  MT_THROW_IF(
+      jointParams.size() != numJointParameters_,
+      "Joint parameters of a frame have {} values; earlier frames have {}.",
+      jointParams.size(),
+      numJointParameters_);
+  values_.insert(values_.end(), jointParams.data(), jointParams.data() + jointParams.size());
+  frameIndices_.push_back(frameIndex);
+  times_.push_back(time);
+}
+
+void JointParamsRecorder::reserve(Eigen::Index numJointParameters, size_t numFrames) {
+  values_.reserve(static_cast<size_t>(numJointParameters) * numFrames);
+  frameIndices_.reserve(numFrames);
+  times_.reserve(numFrames);
+}
+
+Eigen::Map<const Eigen::MatrixXf> JointParamsRecorder::jointParams() const {
+  return {values_.data(), numJointParameters_, static_cast<Eigen::Index>(frameIndices_.size())};
+}
+
+void JointParamsRecorder::send(
+    const rerun::RecordingStream& rec,
+    const std::string& worldPrefix,
+    const std::string& posePrefix,
+    std::span<const std::string> jointNames) const {
+  if (frameIndices_.empty()) {
+    return;
+  }
+  logJointParamsColumns(
+      rec, worldPrefix, posePrefix, jointNames, jointParams(), frameIndices_, times_);
 }
 
 } // namespace momentum

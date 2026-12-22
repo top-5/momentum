@@ -9,6 +9,7 @@ subdirectory = "math"
 template_structs = [
     "Mesh",
     "Mppca",
+    "SupportPlane",
     "Transform"
 ]
 template_classes = [
@@ -23,6 +24,7 @@ structs = [
     "BlendShape",
     "BlendShapeBase",
     "Character",
+    "JointPhysicalProperties",
     "Locator",
     "PoseShape",
     "SkinWeights",
@@ -30,7 +32,11 @@ structs = [
 ]
 template_structs = [
     "CharacterState",
+    "CollisionPrimitive",
     "CollisionGeometryState",
+    "CollisionOverlapResult",
+    "CollisionEllipsoid",
+    "CollisionBox",
     "Joint",
     "JointState",
     "ParameterTransform",
@@ -49,7 +55,6 @@ subdirectory = "character_solver"
 # `<momentum/character_solver_simd/fwd.h>`.
 structs = [
     "ConstraintData",
-    "GaussNewtonSolverQROptions",
     "SimdNormalConstraints",
     "SimdPlaneConstraints",
     "SimdPositionConstraints",
@@ -62,12 +67,16 @@ template_structs = [
     "JointToJointOrientationData",
     "NormalData",
     "OrientationData",
+    "PlaneCollisionContactPoint",
+    "PlaneCollisionDebugEntry",
     "PointTriangleVertexConstraint",
     "PlaneData",
     "PositionData",
     "ProjectionConstraint",
     "SkinnedLocatorConstraint",
     "SkinnedLocatorTriangleConstraint",
+    "SupportContact",
+    "SupportContactList",
     "VertexSDFConstraint",
 ]
 classes = [
@@ -88,7 +97,6 @@ template_classes = [
     "FixedAxisCosErrorFunction",
     "FixedAxisDiffErrorFunction",
     "FloorErrorFunction",
-    "GaussNewtonSolverQR",
     "HeightErrorFunction",
     "JointToJointDistanceErrorFunction",
     "JointToJointPositionErrorFunction",
@@ -98,20 +106,20 @@ template_classes = [
     "NormalErrorFunction",
     "OrientationErrorFunction",
     "OrientationRotDiffErrorFunction",
+    "PlaneCollisionErrorFunction",
+    "PlaneCollisionQuery",
     "PlaneErrorFunction",
     "PointTriangleVertexErrorFunction",
     "PosePriorErrorFunction",
     "PoseTransformSolver",
     "PositionErrorFunction",
     "ProjectionErrorFunction",
-    "SimdCollisionErrorFunction",
     "SkeletonDerivative",
     "SkeletonErrorFunction",
     "SkeletonSolverFunction",
     "SkinnedLocatorErrorFunction",
     "SkinnedLocatorTriangleErrorFunction",
     "StateErrorFunction",
-    "TrustRegionQR",
     "VertexNormalErrorFunction",
     "VertexPlaneErrorFunction",
     "VertexPositionErrorFunction",
@@ -145,9 +153,7 @@ classes = [
     "SimdProjectionErrorFunction",
     "SimdStateErrorFunction",
 ]
-template_classes = [
-    "SimdCollisionErrorFunction",
-]
+template_classes = []
 
 [[fwd]]
 subdirectory = "character_sequence_solver"
@@ -157,14 +163,21 @@ structs = [
     "SequenceSolverOptionsBase",
     "SequenceSolverOptions",
 ]
+template_structs = [
+    "JointToJointSequenceConstraint",
+    "PositionSequenceConstraint",
+]
 template_classes = [
     "AccelerationSequenceErrorFunction",
     "FiniteDifferenceSequenceErrorFunction",
     "JerkSequenceErrorFunction",
+    "JointToJointSequenceErrorFunction",
     "SequenceErrorFunction",
+    "ModelParametersDifferenceSequenceErrorFunction",
     "ModelParametersSequenceErrorFunction",
     "MultiposeSolver",
     "MultiposeSolverFunction",
+    "PositionSequenceErrorFunction",
     "SequenceCholeskySolver",
     "SequenceSolverBase",
     "SequenceSolver",
@@ -180,6 +193,7 @@ structs = [
     "SolverOptions",
     "GaussNewtonSolverOptions",
     "SparseGaussNewtonSolverOptions",
+    "GaussNewtonSolverQROptions",
 ]
 template_classes = [
     "Solver",
@@ -187,7 +201,10 @@ template_classes = [
     "GaussNewtonSolver",
     "SparseGaussNewtonSolver",
     "GradientDescentSolver",
+    "JtJAccumulator",
     "SubsetGaussNewtonSolver",
+    "GaussNewtonSolverQR",
+    "TrustRegionQR",
 ]
 
 [[fwd]]

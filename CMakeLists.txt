@@ -15,11 +15,12 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 
 # Needed by mt_defs.cmake
 # For scikit-build-core builds, we use Development.Module (doesn't require libpython-dev)
-# For regular builds, we need full Development component
+# For regular builds, the Development component is looked up below the build options,
+# only when a target links Python (USD I/O or PyMomentum)
 if(SKBUILD)
   find_package(Python3 REQUIRED COMPONENTS Interpreter Development.Module)
 else()
-  find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
 endif()
 include(cmake/mt_defs.cmake)
 
@@ -71,21 +72,25 @@ mt_option(BUILD_SHARED_LIBS "Build as shared libraries" ON)
 # This ensures the open source build only uses FBX SDK when explicitly available
 if(DEFINED ENV{MOMENTUM_BUILD_WITH_FBXSDK} AND "$ENV{MOMENTUM_BUILD_WITH_FBXSDK}")
   # FBX SDK is available, allow enabling FBX saving
-  mt_option(MOMENTUM_ENABLE_FBX_SAVING "Enable FBX saving via Autodesk FBX SDK (FBX loading always available via OpenFBX)" $ENV{MOMENTUM_BUILD_WITH_FBXSDK})
+  mt_option(MOMENTUM_ENABLE_FBX_SAVING "Enable FBX saving via Autodesk FBX SDK (FBX loading always available via ufbx)" $ENV{MOMENTUM_BUILD_WITH_FBXSDK})
 else()
   # FBX SDK is not available, force FBX saving to OFF
-  set(MOMENTUM_ENABLE_FBX_SAVING OFF CACHE BOOL "Enable FBX saving via Autodesk FBX SDK (FBX loading always available via OpenFBX)" FORCE)
+  set(MOMENTUM_ENABLE_FBX_SAVING OFF CACHE BOOL "Enable FBX saving via Autodesk FBX SDK (FBX loading always available via ufbx)" FORCE)
   if(DEFINED MOMENTUM_ENABLE_FBX_SAVING_OVERRIDE AND MOMENTUM_ENABLE_FBX_SAVING_OVERRIDE)
     message(WARNING "MOMENTUM_ENABLE_FBX_SAVING was requested but MOMENTUM_BUILD_WITH_FBXSDK environment variable is not set. FBX SDK support requires MOMENTUM_BUILD_WITH_FBXSDK=ON. Forcing MOMENTUM_ENABLE_FBX_SAVING to OFF.")
   endif()
 endif()
 mt_option(MOMENTUM_BUILD_IO_USD "Build USD I/O support" OFF)
 mt_option(MOMENTUM_BUILD_PYMOMENTUM "Build Python binding" OFF)
+mt_option(MOMENTUM_USE_SYSTEM_MOMENTUM "Build PyMomentum against an installed momentum" OFF)
+mt_option(MOMENTUM_BUILD_TORCH_EXTENSIONS "Build PyMomentum modules that link against the PyTorch C++ API" ON)
+mt_option(MOMENTUM_BUILD_CUDA_RASTERIZER "Build the CUDA rasterizer and PyMomentum binding" OFF)
 mt_option(MOMENTUM_BUILD_TESTING "Enable building tests" OFF)
 mt_option(MOMENTUM_BUILD_EXAMPLES "Enable building examples" OFF)
 mt_option(MOMENTUM_BUILD_RERUN "Build native Rerun C++ visualization support" ON)
 mt_option(MOMENTUM_ENABLE_PROFILING "Enable building with profiling annotations" OFF)
 mt_option(MOMENTUM_ENABLE_SIMD "Enable building with SIMD instructions" ON)
+mt_option(MOMENTUM_SINGLE_THREADED "Run all Momentum work serially on the calling thread, without dispenso" OFF)
 mt_option(MOMENTUM_INSTALL_EXAMPLES "Install examples" OFF)
 mt_option(MOMENTUM_USE_SYSTEM_GOOGLETEST "Use GoogleTest installed in system" OFF)
 mt_option(MOMENTUM_USE_SYSTEM_MDSPAN "Use mdspan installed in system" OFF)
@@ -102,11 +107,38 @@ if(MOMENTUM_ENABLE_PROFILING AND CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND CMAKE_S
   set(MOMENTUM_ENABLE_PROFILING OFF CACHE BOOL "Enable building with profiling annotations" FORCE)
 endif()
 
+if(MOMENTUM_SINGLE_THREADED AND MOMENTUM_BUILD_PYMOMENTUM)
+  message(FATAL_ERROR "MOMENTUM_SINGLE_THREADED does not support MOMENTUM_BUILD_PYMOMENTUM: PyMomentum uses Dispenso directly.")
+endif()
+
+# io_usd links Python3::Python, and PyMomentum needs the Python headers. A C++-only build
+# without USD needs just the interpreter, so it does not require libpython.
+if(NOT SKBUILD AND (MOMENTUM_BUILD_IO_USD OR MOMENTUM_BUILD_PYMOMENTUM))
+  find_package(Python3 REQUIRED COMPONENTS Interpreter Development)
+endif()
+
 if(MOMENTUM_INSTALL_EXAMPLES AND NOT MOMENTUM_BUILD_EXAMPLES)
   message(WARNING "MOMENTUM_INSTALL_EXAMPLES is ON, but MOMENTUM_BUILD_EXAMPLES is OFF. No examples will be built or installed.")
 endif()
 
 mt_print_options()
+
+if(MOMENTUM_BUILD_CUDA_RASTERIZER)
+  if(CMAKE_VERSION VERSION_LESS 3.18)
+    message(FATAL_ERROR "MOMENTUM_BUILD_CUDA_RASTERIZER requires CMake 3.18 or newer")
+  endif()
+  # enable_language(CUDA) also takes the architectures from the CUDAARCHS environment variable.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
+    message(FATAL_ERROR "Set CMAKE_CUDA_ARCHITECTURES when enabling MOMENTUM_BUILD_CUDA_RASTERIZER")
+  endif()
+  include(CheckLanguage)
+  check_language(CUDA)
+  if(NOT CMAKE_CUDA_COMPILER)
+    message(FATAL_ERROR "MOMENTUM_BUILD_CUDA_RASTERIZER requires a CUDA compiler")
+  endif()
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+endif()
 
 #===============================================================================
 # Find dependencies
@@ -115,11 +147,25 @@ mt_print_options()
 # 3rd party
 find_package(Ceres CONFIG REQUIRED)
 find_package(CLI11 CONFIG REQUIRED)
-find_package(Dispenso CONFIG REQUIRED)
+if(NOT MOMENTUM_SINGLE_THREADED)
+  find_package(Dispenso CONFIG REQUIRED)
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # GCC 14 reports noisy -Wstringop-overflow diagnostics from Dispenso's
+    # vendored moodycamel queue during template instantiation. The include
+    # directories are already marked as system, but the warning still appears in
+    # every translation unit using dispenso::parallel_for and overwhelms CI logs.
+    target_compile_options(Dispenso::dispenso INTERFACE -Wno-stringop-overflow)
+  endif()
+endif()
 find_package(drjit CONFIG REQUIRED)
+# DrJit's debug assertions emit jit_raise references when NDEBUG is unset. Keep
+# drjit-core out of release builds to avoid pulling large transitive libraries
+# into wheels.
+set(momentum_drjit_core_debug_link "$<$<CONFIG:Debug>:drjit-core>")
 find_package(Eigen3 CONFIG REQUIRED)
-if(DEFINED Eigen3_VERSION AND Eigen3_VERSION VERSION_LESS 3.4.0)
-  message(FATAL_ERROR "Momentum requires Eigen 3.4.0 or newer; found ${Eigen3_VERSION}")
+if(DEFINED Eigen3_VERSION AND
+   (Eigen3_VERSION VERSION_LESS 5.0.0 OR Eigen3_VERSION VERSION_GREATER_EQUAL 5.1.0))
+  message(FATAL_ERROR "Momentum requires Eigen 5.0.x; found ${Eigen3_VERSION}")
 endif()
 find_package(ezc3d CONFIG REQUIRED)
 find_package(Microsoft.GSL CONFIG REQUIRED)
@@ -127,13 +173,50 @@ find_package(fmt CONFIG REQUIRED)
 find_package(fx-gltf CONFIG REQUIRED)
 find_package(indicators 2.3 CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
-find_package(openfbx CONFIG REQUIRED)
+# FBX loading uses ufbx: an installed ufbx package, or else ufbx.c of the release built here. A
+# PyMomentum build against an installed momentum gets ufbx from the momentum package.
+if(NOT MOMENTUM_USE_SYSTEM_MOMENTUM)
+  find_package(ufbx CONFIG QUIET)
+  if(NOT ufbx_FOUND)
+    include(FetchContent)
+    FetchContent_Declare(
+      ufbx
+      URL https://github.com/ufbx/ufbx/archive/refs/tags/v0.23.2.tar.gz
+      URL_HASH SHA256=c0547ea78186df65f4ddbdfc174dc83c5b0d15fd792511276e2bca9ea1ca40e5
+    )
+    FetchContent_MakeAvailable(ufbx)
+    add_library(ufbx STATIC "${ufbx_SOURCE_DIR}/ufbx.c")
+    target_include_directories(ufbx PUBLIC "$<BUILD_INTERFACE:${ufbx_SOURCE_DIR}>")
+    set_target_properties(ufbx PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    add_library(ufbx::ufbx ALIAS ufbx)
+    install(
+      TARGETS ufbx
+      EXPORT momentumTargets
+      ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+    )
+  endif()
+endif()
 if(MOMENTUM_BUILD_IO_USD)
   find_package(pxr CONFIG REQUIRED HINTS ${CMAKE_INSTALL_PREFIX} ${CMAKE_INSTALL_PREFIX}/cmake)
   find_package(TBB CONFIG REQUIRED)
 endif()
 find_package(re2 MODULE REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
+if(MSVC AND MOMENTUM_BUILD_CUDA_RASTERIZER)
+  # spdlog 1.16 and older add /Zc:__cplusplus for every language, and nvcc reads it as an input
+  # file, so hand it to the host compiler in CUDA sources.
+  get_target_property(_spdlog_options spdlog::spdlog_header_only INTERFACE_COMPILE_OPTIONS)
+  if(_spdlog_options)
+    list(
+      TRANSFORM _spdlog_options
+      REPLACE "^/Zc:__cplusplus$"
+      "$<IF:$<COMPILE_LANGUAGE:CUDA>,-Xcompiler=/Zc:__cplusplus,/Zc:__cplusplus>"
+    )
+    set_target_properties(
+      spdlog::spdlog_header_only PROPERTIES INTERFACE_COMPILE_OPTIONS "${_spdlog_options}"
+    )
+  endif()
+endif()
 find_package(urdfdom CONFIG REQUIRED)
 
 if(MOMENTUM_USE_SYSTEM_MDSPAN)
@@ -158,7 +241,7 @@ if(MOMENTUM_BUILD_RERUN)
   else()
     include(FetchContent)
     FetchContent_Declare(rerun_sdk
-      URL https://github.com/rerun-io/rerun/releases/download/0.28.2/rerun_cpp_sdk.zip
+      URL https://github.com/rerun-io/rerun/releases/download/0.45.0/rerun_cpp_sdk.zip
     )
     FetchContent_MakeAvailable(rerun_sdk)
   endif()
@@ -205,9 +288,51 @@ if(MOMENTUM_BUILD_TESTING OR MOMENTUM_BUILD_PYMOMENTUM)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
 
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+  # GCC emits very noisy psABI notes for arm64 vector and Eigen types after its
+  # GCC 10 ABI correction. We build the wheel with one toolchain, so these notes
+  # do not indicate a mixed-ABI problem and only obscure real warnings in CI.
+  add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-Wno-psabi>)
+endif()
+
 if(MSVC)
-  add_compile_options(/bigobj)
-  add_compile_options(/utf-8)
+  # C/C++ only: nvcc treats unknown slash options as input files.
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>)
+  add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/utf-8>)
+endif()
+
+# Build only PyMomentum, linking the momentum and axel libraries that are
+# already installed (e.g. by the momentum-cpp package) instead of rebuilding them.
+if(MOMENTUM_USE_SYSTEM_MOMENTUM)
+  if(NOT MOMENTUM_BUILD_PYMOMENTUM)
+    message(FATAL_ERROR "MOMENTUM_USE_SYSTEM_MOMENTUM requires MOMENTUM_BUILD_PYMOMENTUM")
+  endif()
+  if(CMAKE_VERSION VERSION_LESS 3.18)
+    message(FATAL_ERROR "MOMENTUM_USE_SYSTEM_MOMENTUM requires CMake 3.18 or newer")
+  endif()
+  find_package(momentum CONFIG REQUIRED)
+  # Map the in-tree target names used by pymomentum to the exported targets.
+  add_library(axel ALIAS axel::axel)
+  foreach(_target
+      camera character character_sequence_solver character_solver common diff_ik
+      io_bvh io_character io_fbx io_file_save_options io_gltf io_legacy_json
+      io_marker io_obj io_shape io_skeleton io_urdf io_usd marker_tracker math
+      momentum process_markers rasterizer rasterizer_cuda skeleton solver)
+    if(TARGET momentum::${_target})
+      add_library(${_target} ALIAS momentum::${_target})
+    endif()
+  endforeach()
+  # Not installed, but used by pymomentum.geometry_test_utils.
+  mt_library(
+    NAME character_test_helpers
+    HEADERS_VARS character_test_helpers_public_headers
+    SOURCES_VARS character_test_helpers_sources
+    PUBLIC_LINK_LIBRARIES
+      character
+    NO_INSTALL
+  )
+  add_subdirectory(pymomentum)
+  return()
 endif()
 
 # 1st party
@@ -238,12 +363,29 @@ mt_library(
     MOMENTUM_WITH_SPDLOG=1
 )
 
+# Momentum's internal parallel loops use Dispenso unless built single-threaded.
+if(MOMENTUM_SINGLE_THREADED)
+  set(momentum_parallel_link_libraries)
+else()
+  set(momentum_parallel_link_libraries Dispenso::dispenso)
+endif()
+
+mt_library(
+  NAME parallel
+  HEADERS_VARS parallel_public_headers
+  PUBLIC_LINK_LIBRARIES
+    common
+    ${momentum_parallel_link_libraries}
+)
+
 mt_library(
   NAME simd
   HEADERS_VARS simd_public_headers
   PUBLIC_LINK_LIBRARIES
     Eigen3::Eigen
     drjit
+    # DrJit's debug assertions emit jit_raise references when NDEBUG is unset.
+    ${momentum_drjit_core_debug_link}
 )
 
 mt_library(
@@ -328,9 +470,10 @@ mt_library(
     math
     skeleton
     axel
-    Dispenso::dispenso
     Eigen3::Eigen
     Microsoft.GSL::GSL
+  PRIVATE_LINK_LIBRARIES
+    parallel
 )
 
 mt_library(
@@ -365,7 +508,7 @@ mt_library(
     Eigen3::Eigen
     Microsoft.GSL::GSL
   PRIVATE_LINK_LIBRARIES
-    Dispenso::dispenso
+    parallel
 )
 
 mt_library(
@@ -376,7 +519,7 @@ mt_library(
     character_solver
     simd
   PRIVATE_LINK_LIBRARIES
-    Dispenso::dispenso
+    parallel
 )
 
 mt_library(
@@ -388,7 +531,7 @@ mt_library(
     Eigen3::Eigen
     Microsoft.GSL::GSL
   PRIVATE_LINK_LIBRARIES
-    Dispenso::dispenso
+    parallel
 )
 
 mt_library(
@@ -413,7 +556,7 @@ mt_library(
   PUBLIC_LINK_LIBRARIES
     character_solver
     Ceres::ceres
-    Dispenso::dispenso
+    ${momentum_parallel_link_libraries}
 )
 
 mt_library(
@@ -462,7 +605,7 @@ if(MOMENTUM_ENABLE_FBX_SAVING)
 
   set(io_fbx_private_link_libraries fbxsdk::fbxsdk)
 else()
-  # When FBX SDK is not available, use OpenFBX-only mode (OpenFBX is always available)
+  # When FBX SDK is not available, use ufbx-only mode (ufbx is always available)
   set(io_fbx_private_link_libraries )
 endif()
 
@@ -471,6 +614,18 @@ mt_library(
   NAME io_file_save_options
   HEADERS_VARS
     io_file_save_options_public_headers
+)
+
+mt_library(
+  NAME io_json_utils
+  HEADERS_VARS io_json_utils_public_headers
+  SOURCES_VARS io_json_utils_sources
+  PUBLIC_LINK_LIBRARIES
+    character
+    nlohmann_json::nlohmann_json
+  PRIVATE_LINK_LIBRARIES
+    common
+    math
 )
 
 mt_library(
@@ -486,25 +641,14 @@ mt_library(
     io_skeleton
   PRIVATE_LINK_LIBRARIES
     io_common
+    io_json_utils
     ${io_fbx_private_link_libraries}
-    OpenFBX
+    ufbx::ufbx
 )
 
 if(MOMENTUM_ENABLE_FBX_SAVING)
   target_compile_definitions(io_fbx PRIVATE MOMENTUM_WITH_FBX_SDK)
 endif()
-
-mt_library(
-  NAME io_json_utils
-  HEADERS_VARS io_json_utils_public_headers
-  SOURCES_VARS io_json_utils_sources
-  PUBLIC_LINK_LIBRARIES
-    character
-    nlohmann_json::nlohmann_json
-  PRIVATE_LINK_LIBRARIES
-    common
-    math
-)
 
 mt_library(
   NAME io_gltf
@@ -529,6 +673,8 @@ mt_library(
   NAME io_urdf
   HEADERS_VARS
     io_urdf_public_headers
+  PRIVATE_HEADERS_VARS
+    io_urdf_private_headers
   SOURCES_VARS io_urdf_sources
   PUBLIC_LINK_LIBRARIES
     character
@@ -582,6 +728,15 @@ mt_library(
 )
 
 mt_library(
+  NAME io_obj
+  HEADERS_VARS io_obj_public_headers
+  SOURCES_VARS io_obj_sources
+  PUBLIC_LINK_LIBRARIES
+    character
+    io_common
+)
+
+mt_library(
   NAME io_motion
   HEADERS_VARS io_motion_public_headers
   SOURCES_VARS io_motion_sources
@@ -626,6 +781,7 @@ mt_library(
     io_common
     io_legacy_json
     io_marker
+    io_obj
     io_motion
     io_shape
     ${io_usd_library}
@@ -683,7 +839,40 @@ mt_library(
     Eigen3::Eigen
     mdspan::mdspan
     Microsoft.GSL::GSL
+  PUBLIC_COMPILE_DEFINITIONS
+    MDSPAN_USE_PAREN_OPERATOR=1
 )
+
+if(MOMENTUM_BUILD_CUDA_RASTERIZER)
+  # The static CUDA runtime by default, so modules such as the wheels' _renderer_cuda need only the
+  # NVIDIA driver, not a matching libcudart. CMAKE_CUDA_RUNTIME_LIBRARY=Shared selects the shared one.
+  string(TOUPPER "${CMAKE_CUDA_RUNTIME_LIBRARY}" _rasterizer_cuda_runtime_kind)
+  if(_rasterizer_cuda_runtime_kind STREQUAL "SHARED")
+    set(_rasterizer_cuda_runtime CUDA::cudart)
+  else()
+    set(_rasterizer_cuda_runtime CUDA::cudart_static)
+  endif()
+  mt_library(
+    NAME rasterizer_cuda
+    HEADERS_VARS
+      rasterizer_cuda_public_headers
+    PRIVATE_HEADERS_VARS
+      rasterizer_cuda_private_headers
+    SOURCES_VARS
+      rasterizer_cuda_sources
+    PUBLIC_LINK_LIBRARIES
+      camera
+      common
+      ${_rasterizer_cuda_runtime}
+      Eigen3::Eigen
+    PRIVATE_LINK_LIBRARIES
+      rasterizer
+  )
+  set_target_properties(rasterizer_cuda PROPERTIES
+    CUDA_STANDARD 17
+    CUDA_STANDARD_REQUIRED ON
+  )
+endif()
 
 if(MOMENTUM_BUILD_RERUN)
   mt_library(
@@ -707,6 +896,19 @@ if(MOMENTUM_BUILD_RERUN)
     PRIVATE_LINK_LIBRARIES
       rerun_eigen_adapters
       axel
+  )
+
+  mt_library(
+    NAME rerun_sink
+    HEADERS_VARS
+      rerun_sink_public_headers
+    SOURCES_VARS
+      rerun_sink_sources
+    PUBLIC_LINK_LIBRARIES
+      rerun
+      CLI11::CLI11
+    PRIVATE_LINK_LIBRARIES
+      common
   )
 endif()
 
@@ -796,6 +998,12 @@ if(MOMENTUM_BUILD_TESTING)
   )
 
   mt_test(
+    NAME parallel_test
+    SOURCES_VARS parallel_test_sources
+    LINK_LIBRARIES parallel
+  )
+
+  mt_test(
     NAME progress_bar_test
     SOURCES_VARS progress_bar_test_sources
     LINK_LIBRARIES progress_bar
@@ -810,13 +1018,17 @@ if(MOMENTUM_BUILD_TESTING)
   mt_test(
     NAME online_qr_test
     SOURCES_VARS online_qr_test_sources
-    LINK_LIBRARIES online_qr
+    LINK_LIBRARIES
+      math
+      online_qr
   )
 
   mt_test(
     NAME math_test
     SOURCES_VARS math_test_sources
-    LINK_LIBRARIES math
+    LINK_LIBRARIES
+      math
+      test_helpers
   )
 
   mt_test(
@@ -831,7 +1043,19 @@ if(MOMENTUM_BUILD_TESTING)
     LINK_LIBRARIES simd_generalized_loss
   )
 
-  # TODO: Add solver_test
+  # TODO: Add the rest of solver_test_sources; gauss_newton_solver_test and trust_region_qr_test
+  # cover part of it.
+  mt_test(
+    NAME gauss_newton_solver_test
+    SOURCES_VARS gauss_newton_solver_test_sources
+    LINK_LIBRARIES solver
+  )
+
+  mt_test(
+    NAME trust_region_qr_test
+    SOURCES_VARS trust_region_qr_test_sources
+    LINK_LIBRARIES solver
+  )
 
   mt_test(
     NAME character_test
@@ -850,6 +1074,7 @@ if(MOMENTUM_BUILD_TESTING)
       character_test_helpers
       error_function_helper
       solver_test_helper
+      test_helpers
   )
 
   if(NOT APPLE) # TODO: Fix
@@ -889,16 +1114,23 @@ if(MOMENTUM_BUILD_TESTING)
 
   mt_test(
     NAME io_common_test
-    LINK_LIBRARIES io_common
+    LINK_LIBRARIES io_common io_json_utils
     SOURCES_VARS io_common_test_sources
   )
 
   # TODO: Add io_gltf_test
 
   mt_test(
+    NAME io_gltf_mesh_test
+    SOURCES_VARS io_gltf_mesh_test_sources
+    LINK_LIBRARIES io_gltf
+  )
+
+  mt_test(
     NAME io_marker_test
     SOURCES_VARS io_marker_test_sources
     LINK_LIBRARIES
+      io_gltf
       io_marker
       io_test_helper
     ENV
@@ -929,10 +1161,19 @@ if(MOMENTUM_BUILD_TESTING)
     NAME io_bvh_test
     SOURCES_VARS io_bvh_test_sources
     LINK_LIBRARIES
+      character_test_helpers
       io_bvh
       io_test_helper
     ENV
       "TEST_RESOURCES_PATH=${CMAKE_SOURCE_DIR}/momentum/test/resources"
+  )
+
+  mt_test(
+    NAME io_obj_test
+    SOURCES_VARS io_obj_test_sources
+    LINK_LIBRARIES
+      io_obj
+      io_test_helper
   )
 
   mt_test(
@@ -950,6 +1191,7 @@ if(MOMENTUM_BUILD_TESTING)
     SOURCES_VARS io_legacy_json_test_sources
     LINK_LIBRARIES
       character_test_helpers
+      character_test_helpers_gtest
       io_legacy_json
       io_test_helper
     ENV
@@ -997,6 +1239,16 @@ if(MOMENTUM_BUILD_TESTING)
       axel
   )
 
+  if(MOMENTUM_BUILD_CUDA_RASTERIZER)
+    mt_test(
+      NAME rasterizer_cuda_test
+      SOURCES_VARS rasterizer_cuda_test_sources
+      LINK_LIBRARIES
+        rasterizer
+        rasterizer_cuda
+    )
+  endif()
+
   mt_test(
     NAME glove_utils_test
     SOURCES_VARS glove_utils_test_sources
@@ -1022,6 +1274,14 @@ if(MOMENTUM_BUILD_TESTING)
         rerun
         rerun_eigen_adapters
     )
+
+    mt_test(
+      NAME rerun_sink_test
+      SOURCES_VARS rerun_sink_test_sources
+      LINK_LIBRARIES
+        io_test_helper
+        rerun_sink
+    )
   endif()
 endif()
 
@@ -1037,11 +1297,59 @@ if(MOMENTUM_BUILD_EXAMPLES)
       math
   )
 
+  mt_library(
+    NAME convert_model_helpers
+    HEADERS_VARS convert_model_headers
+    SOURCES_VARS convert_model_helpers_sources
+    PUBLIC_LINK_LIBRARIES
+      character
+    PRIVATE_LINK_LIBRARIES
+      io_bvh
+      io_character
+      io_marker
+      io_urdf
+    NO_INSTALL
+    STATIC
+  )
+
   mt_executable(
     NAME convert_model
     SOURCES_VARS convert_model_sources
     LINK_LIBRARIES
-      io_character
+      convert_model_helpers
+      CLI11::CLI11
+  )
+
+  mt_executable(
+    NAME export_rig
+    SOURCES_VARS export_rig_sources
+    LINK_LIBRARIES
+      convert_model_helpers
+      CLI11::CLI11
+  )
+
+  mt_executable(
+    NAME apply_motion
+    SOURCES_VARS apply_motion_sources
+    LINK_LIBRARIES
+      convert_model_helpers
+      CLI11::CLI11
+  )
+
+  mt_executable(
+    NAME split_characters
+    SOURCES_VARS split_characters_sources
+    LINK_LIBRARIES
+      convert_model_helpers
+      io_common
+      CLI11::CLI11
+  )
+
+  mt_executable(
+    NAME combine_characters
+    SOURCES_VARS combine_characters_sources
+    LINK_LIBRARIES
+      convert_model_helpers
       io_marker
       CLI11::CLI11
   )
@@ -1053,6 +1361,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_gltf
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )
@@ -1063,6 +1372,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_fbx
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )
@@ -1073,6 +1383,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_marker
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )
@@ -1083,6 +1394,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_urdf
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )
@@ -1093,6 +1405,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_bvh
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )
@@ -1144,6 +1457,7 @@ if(MOMENTUM_BUILD_EXAMPLES)
       LINK_LIBRARIES
         io_usd
         rerun
+        rerun_sink
         CLI11::CLI11
         rerun_sdk
     )

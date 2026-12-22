@@ -15,22 +15,27 @@
 #include "momentum/character_sequence_solver/sequence_solver.h"
 #include "momentum/character_sequence_solver/sequence_solver_function.h"
 #include "momentum/character_sequence_solver/state_sequence_error_function.h"
-#include "momentum/character_solver/gauss_newton_solver_qr.h"
 #include "momentum/character_solver/limit_error_function.h"
 #include "momentum/character_solver/model_parameters_error_function.h"
 #include "momentum/character_solver/orientation_error_function.h"
 #include "momentum/character_solver/position_error_function.h"
-#include "momentum/character_solver/trust_region_qr.h"
+#include "momentum/character_solver/skeleton_solver_function.h"
 #include "momentum/math/fmt_eigen.h"
+#include "momentum/math/random.h"
 #include "momentum/solver/gauss_newton_solver.h"
+#include "momentum/solver/gauss_newton_solver_qr.h"
 #include "momentum/solver/subset_gauss_newton_solver.h"
+#include "momentum/solver/trust_region_qr.h"
 #include "momentum/test/character/character_helpers.h"
 #include "momentum/test/solver/solver_test_helpers.h"
+
+#if !defined(MOMENTUM_SINGLE_THREADED)
+#include <dispenso/thread_pool.h>
+#endif
 
 #include <gtest/gtest.h>
 
 #include <chrono>
-#include <cmath>
 
 using namespace momentum;
 
@@ -50,17 +55,12 @@ std::vector<int> toIntVector(const ParameterSet& params, const Character& charac
 }
 
 template <typename T>
-Eigen::VectorX<T> deterministicParameters(Eigen::Index nParams, size_t seed) {
-  Eigen::VectorX<T> result(nParams);
-  for (Eigen::Index i = 0; i < nParams; ++i) {
-    result(i) = static_cast<T>(0.25 * std::sin(0.37 * static_cast<double>(i + 1 + 17 * seed)));
-  }
-  return result;
-}
-
-template <typename T>
 struct MultiPoseTestProblem {
-  MultiPoseTestProblem(const Character& character, size_t nFrames, ParameterSet universalParams_in);
+  MultiPoseTestProblem(
+      Random<>& rng,
+      const Character& character,
+      size_t nFrames,
+      ParameterSet universalParams_in);
 
   std::vector<std::shared_ptr<PositionErrorFunctionT<T>>> positionErrors;
   std::vector<std::shared_ptr<OrientationErrorFunctionT<T>>> orientErrors;
@@ -70,20 +70,21 @@ struct MultiPoseTestProblem {
 
 template <typename T>
 MultiPoseTestProblem<T>::MultiPoseTestProblem(
+    Random<>& rng,
     const Character& character,
     size_t nFrames,
     ParameterSet universalParams_in)
     : universalParams(universalParams_in) {
   const ParameterTransformT<T> parameterTransform = character.parameterTransform.cast<T>();
-  Eigen::VectorX<T> randomParams_base =
-      deterministicParameters<T>(parameterTransform.numAllModelParameters(), 0);
+  auto randomParams_base = rng.template uniform<Eigen::VectorX<T>>(
+      parameterTransform.numAllModelParameters(), T(-0.25), T(0.25));
 
   positionErrors.resize(nFrames);
   orientErrors.resize(nFrames);
   targetParams.resize(nFrames);
   for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
-    Eigen::VectorX<T> randomParams_cur =
-        deterministicParameters<T>(parameterTransform.numAllModelParameters(), iFrame + 1);
+    auto randomParams_cur = rng.template uniform<Eigen::VectorX<T>>(
+        parameterTransform.numAllModelParameters(), T(-0.25), T(0.25));
     for (int i = 0; i < parameterTransform.numAllModelParameters(); ++i) {
       if (universalParams.test(i)) {
         randomParams_cur[i] = randomParams_base[i];
@@ -117,6 +118,7 @@ MultiPoseTestProblem<T>::MultiPoseTestProblem(
 template <typename T>
 struct MultiposeSolverTest : public testing::Test {
   using Type = T;
+  Random<> rng{12345};
 };
 
 TYPED_TEST_SUITE(MultiposeSolverTest, Types);
@@ -137,7 +139,7 @@ TYPED_TEST(MultiposeSolverTest, CompareGaussNewton) {
   enabledParams.set();
 
   const size_t nFrames = 2;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   MultiposeSolverFunctionT<T> solverFunction(
       &character.skeleton,
@@ -163,6 +165,7 @@ TYPED_TEST(MultiposeSolverTest, CompareGaussNewton) {
 template <typename T>
 struct SequenceSolverTest : testing::Test {
   using Type = T;
+  Random<> rng{12345};
 };
 
 TYPED_TEST_SUITE(SequenceSolverTest, Types);
@@ -183,7 +186,7 @@ TYPED_TEST(SequenceSolverTest, CompareSequenceMultiPose) {
   universalParams.set(7);
 
   const size_t nFrames = 3;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunction(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -247,7 +250,7 @@ TYPED_TEST(SequenceSolverTest, CompareGaussNewton) {
   universalParams.set(7);
 
   const size_t nFrames = 3;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunction(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -287,7 +290,7 @@ TYPED_TEST(SequenceSolverTest, CompareMultithreaded) {
   universalParams.set(7);
 
   const size_t nFrames = 5;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunction(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -338,7 +341,7 @@ TYPED_TEST(SequenceSolverTest, CompareCholesky) {
   universalParams.set(7);
 
   const size_t nFrames = 3;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunctionQr(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -388,6 +391,175 @@ TYPED_TEST(SequenceSolverTest, CompareCholesky) {
   EXPECT_NEAR((parametersQr - parametersCholesky).norm(), T(0), Eps<T>(1e-4f, 1e-8));
 }
 
+// The character has one model parameter per joint parameter. Each position constraint uses only a
+// few parameters, so the frame and sequence Jacobians are sparse. The Cholesky solver must take
+// the same step as the QR solver, with dense J^T J and when it skips zero entries.
+TYPED_TEST(SequenceSolverTest, CompareCholeskySparseJacobian) {
+  using T = typename TestFixture::Type;
+
+  Character character = createTestCharacter(20);
+  character.parameterTransform = ParameterTransform::identity(character.skeleton.getJointNames());
+  character.parameterLimits.clear();
+  const ParameterTransformT<T> parameterTransform = character.parameterTransform.cast<T>();
+  const auto nParams = character.parameterTransform.numAllModelParameters();
+
+  // The joint scales are shared by all frames.
+  ParameterSet universalParams;
+  for (Eigen::Index i = kParametersPerJoint - 1; i < nParams; i += kParametersPerJoint) {
+    universalParams.set(i);
+  }
+
+  const size_t nFrames = 4;
+  SequenceSolverFunctionT<T> functionQr(character, parameterTransform, universalParams, nFrames);
+  SequenceSolverFunctionT<T> functionCholesky(
+      character, parameterTransform, universalParams, nFrames);
+  for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
+    const ModelParametersT<T> target =
+        this->rng.template uniform<VectorX<T>>(nParams, T(-0.2), T(0.2));
+    const SkeletonStateT<T> state(parameterTransform.apply(target), character.skeleton);
+    auto positionError = std::make_shared<PositionErrorFunctionT<T>>(character);
+    for (size_t iJoint = 0; iJoint < character.skeleton.joints.size(); ++iJoint) {
+      positionError->addConstraint(
+          PositionDataT<T>(
+              Eigen::Vector3<T>::UnitX(),
+              state.jointState[iJoint].transform * Eigen::Vector3<T>::UnitX(),
+              iJoint,
+              1.0));
+    }
+    functionQr.addErrorFunction(iFrame, positionError);
+    functionCholesky.addErrorFunction(iFrame, positionError);
+  }
+  auto smoothnessError = std::make_shared<ModelParametersSequenceErrorFunctionT<T>>(character);
+  for (size_t iFrame = 0; iFrame + 1 < nFrames; ++iFrame) {
+    functionQr.addSequenceErrorFunction(iFrame, smoothnessError);
+    functionCholesky.addSequenceErrorFunction(iFrame, smoothnessError);
+  }
+
+  auto optionsQr = SequenceSolverOptions();
+  optionsQr.minIterations = 1;
+  optionsQr.maxIterations = 1;
+  optionsQr.threshold = 0.0f;
+  optionsQr.regularization = 0.37f;
+  optionsQr.multithreaded = false;
+
+  auto optionsCholesky = SequenceCholeskySolverOptions();
+  optionsCholesky.minIterations = 1;
+  optionsCholesky.maxIterations = 1;
+  optionsCholesky.threshold = 0.0f;
+  optionsCholesky.regularization = optionsQr.regularization;
+  optionsCholesky.multithreaded = false;
+  optionsCholesky.chunkSize = 2;
+
+  const Eigen::VectorX<T> parametersInit = functionQr.getJoinedParameterVector();
+
+  SequenceSolverT<T> solverQr(optionsQr, &functionQr);
+  Eigen::VectorX<T> parametersQr = parametersInit;
+  solverQr.solve(parametersQr);
+
+  EXPECT_GT((parametersQr - parametersInit).norm(), T(0.1));
+  for (const bool useSparseJtJ : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "useSparseJtJ=" << useSparseJtJ);
+    optionsCholesky.useSparseJtJ = useSparseJtJ;
+    SequenceCholeskySolverT<T> solverCholesky(optionsCholesky, &functionCholesky);
+    Eigen::VectorX<T> parametersCholesky = parametersInit;
+    solverCholesky.solve(parametersCholesky);
+
+    EXPECT_LE(
+        (parametersQr - parametersCholesky).norm(),
+        Eps<T>(1e-3f, 1e-8) * (parametersQr - parametersInit).norm());
+  }
+
+  // The QR solver with the sparse banded QR takes the same step, serially and multithreaded.
+  for (const bool multithreaded : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "sparse QR, multithreaded=" << multithreaded);
+    auto optionsSparseQr = optionsQr;
+    optionsSparseQr.useSparseQR = true;
+    optionsSparseQr.multithreaded = multithreaded;
+    SequenceSolverT<T> solverSparseQr(optionsSparseQr, &functionQr);
+    Eigen::VectorX<T> parametersSparseQr = parametersInit;
+    solverSparseQr.solve(parametersSparseQr);
+
+    EXPECT_LE(
+        (parametersQr - parametersSparseQr).norm(),
+        Eps<T>(1e-3f, 1e-8) * (parametersQr - parametersInit).norm());
+  }
+}
+
+TYPED_TEST(SequenceSolverTest, CompareCholeskyPerFrameOnlyAcrossBatchesAndIterations) {
+  using T = typename TestFixture::Type;
+
+  const Character character = createTestCharacter();
+  ParameterTransformT<T> castedCharacterParameterTransform = character.parameterTransform.cast<T>();
+
+  ParameterSet universalParams;
+  universalParams.set(2);
+  universalParams.set(4);
+  universalParams.set(7);
+
+  constexpr size_t kWorkerCount = 1;
+  // One pool worker plus the caller processes four one-frame chunks in two batches.
+  constexpr size_t nFrames = 2 * (kWorkerCount + 1);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
+
+  const auto populateSolverFunction = [&](SequenceSolverFunctionT<T>& result) {
+    for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
+      result.addErrorFunction(iFrame, problem.positionErrors[iFrame]);
+      result.addErrorFunction(iFrame, problem.orientErrors[iFrame]);
+    }
+  };
+
+  SequenceSolverFunctionT<T> sequenceSolverFunctionQr(
+      character, castedCharacterParameterTransform, problem.universalParams, nFrames);
+  populateSolverFunction(sequenceSolverFunctionQr);
+  SequenceSolverFunctionT<T> sequenceSolverFunctionCholesky(
+      character, castedCharacterParameterTransform, problem.universalParams, nFrames);
+  populateSolverFunction(sequenceSolverFunctionCholesky);
+
+  auto solverOptionsQr = SequenceSolverOptions();
+  solverOptionsQr.minIterations = 2;
+  solverOptionsQr.maxIterations = 2;
+  solverOptionsQr.threshold = 0.0f;
+  solverOptionsQr.regularization = 0.37f;
+  solverOptionsQr.multithreaded = false;
+
+  auto solverOptionsCholesky = SequenceCholeskySolverOptions();
+  solverOptionsCholesky.minIterations = solverOptionsQr.minIterations;
+  solverOptionsCholesky.maxIterations = solverOptionsQr.maxIterations;
+  solverOptionsCholesky.threshold = solverOptionsQr.threshold;
+  solverOptionsCholesky.regularization = solverOptionsQr.regularization;
+  solverOptionsCholesky.multithreaded = true;
+  solverOptionsCholesky.chunkSize = 1;
+  solverOptionsCholesky.useDoublePrecisionNormalEquations = true;
+
+  const Eigen::VectorX<T> parametersInit = sequenceSolverFunctionQr.getJoinedParameterVector();
+
+  SequenceSolverT<T> solverQr(solverOptionsQr, &sequenceSolverFunctionQr);
+  Eigen::VectorX<T> parametersQr = parametersInit;
+  solverQr.solve(parametersQr);
+  const T errQr = sequenceSolverFunctionQr.getError(parametersQr);
+
+  SequenceCholeskySolverT<T> solverCholesky(solverOptionsCholesky, &sequenceSolverFunctionCholesky);
+  Eigen::VectorX<T> parametersCholesky = parametersInit;
+#if defined(MOMENTUM_SINGLE_THREADED)
+  solverCholesky.solve(parametersCholesky);
+#else
+  auto& threadPool = dispenso::globalThreadPool();
+  const auto originalWorkerCount = threadPool.numThreads();
+  threadPool.resize(kWorkerCount);
+  try {
+    solverCholesky.solve(parametersCholesky);
+  } catch (...) {
+    threadPool.resize(originalWorkerCount);
+    throw;
+  }
+  threadPool.resize(originalWorkerCount);
+#endif
+  const T errCholesky = sequenceSolverFunctionCholesky.getError(parametersCholesky);
+
+  EXPECT_NEAR(errQr, errCholesky, Eps<T>(5e-5f, 1e-8));
+  EXPECT_NEAR((parametersQr - parametersCholesky).norm(), T(0), Eps<T>(1e-4f, 1e-8));
+}
+
 TYPED_TEST(SequenceSolverTest, CompareCholeskyScalarLdltWithoutUniversalParameters) {
   using T = typename TestFixture::Type;
 
@@ -396,7 +568,7 @@ TYPED_TEST(SequenceSolverTest, CompareCholeskyScalarLdltWithoutUniversalParamete
 
   const ParameterSet universalParams;
   const size_t nFrames = 4;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   const auto populateSolverFunction = [&](SequenceSolverFunctionT<T>& result) {
     for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
@@ -456,7 +628,7 @@ TYPED_TEST(SequenceSolverTest, CompareCholeskyMultithreaded) {
   universalParams.set(7);
 
   const size_t nFrames = 4;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   const auto populateSolverFunction = [&](SequenceSolverFunctionT<T>& result) {
     for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
@@ -542,7 +714,7 @@ TYPED_TEST(SequenceSolverTest, CompareCholeskyMixedSequenceBoundaryCases) {
   universalParams.set(7);
 
   const size_t nFrames = 5;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   const auto populateSolverFunction = [&](SequenceSolverFunctionT<T>& result) {
     for (size_t iFrame = 0; iFrame < nFrames; ++iFrame) {
@@ -613,7 +785,7 @@ TYPED_TEST(SequenceSolverTest, CompareCholeskyOnlyUniversalParameters) {
   universalParams.set(7);
 
   const size_t nFrames = 4;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunctionCholesky(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -670,7 +842,7 @@ TYPED_TEST(SequenceSolverTest, MixedFrameCountErrorFunctions) {
   // - StateSequenceErrorFunction at frames 0,1,2 (2-frame windows)
   // - AccelerationSequenceErrorFunction at frames 0,1 (3-frame windows)
   const size_t nFrames = 5;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunction(
       character, castedCharacterParameterTransform, problem.universalParams, nFrames);
@@ -725,7 +897,7 @@ TYPED_TEST(SequenceSolverTest, OnlySharedParams) {
   universalParams.set(7);
 
   const size_t nFrames = 5;
-  MultiPoseTestProblem<T> problem(character, nFrames, universalParams);
+  MultiPoseTestProblem<T> problem(this->rng, character, nFrames, universalParams);
 
   SequenceSolverFunctionT<T> sequenceSolverFunction(
       character, castedCharacterParameterTransform, universalParams, nFrames);

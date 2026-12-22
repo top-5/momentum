@@ -3,7 +3,7 @@ name: CI Ubuntu
 on:
   push:
     branches:
-      - "**"
+      - main
     paths-ignore:
       - "**/website/**"
   pull_request:
@@ -31,12 +31,35 @@ jobs:
         mode: [""]
     env:
       MOMENTUM_ENABLE_SIMD: ${{ matrix.simd }}
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_EXTRAFILES: /tmp/native-cpu.txt
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record native CPU for ccache
+        run: |
+          lscpu | sed -n '/^Model name:/p;/^Flags:/p' > /tmp/native-cpu.txt
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          key: ${{ github.workflow }}-cpp-ubuntu-simd-${{ matrix.simd }}-${{ matrix.mode == '' && 'opt' || 'dev' }}
+          # ccache-action appends a timestamp when saving; restore keys are the timestamp-free prefixes.
+          # Keep SIMD and build mode in the cache key. Native CPU information
+          # belongs in CCACHE_EXTRAFILES so one archive can contain entries for
+          # multiple GitHub runner CPU variants while ccache still rejects
+          # objects built for a different -march=native expansion.
+          restore-keys: |
+            ${{ github.workflow }}-cpp-ubuntu-simd-${{ matrix.simd }}-${{ matrix.mode == '' && 'opt' || 'dev' }}
+          max-size: 2G
+
+      - name: Reset ccache stats
+        run: ccache --zero-stats
 
       - name: Set up pixi
-        uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.5
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
         with:
           cache: true
 
@@ -54,22 +77,102 @@ jobs:
         run: |
           MOMENTUM_BUILD_PYMOMENTUM=$MOMENTUM_BUILD_PYMOMENTUM \
             MOMENTUM_ENABLE_SIMD=$MOMENTUM_ENABLE_SIMD \
-            pixi run install
+            pixi run install_no_build
           pixi run cmake \
             -S momentum/examples/hello_world \
             -B momentum/examples/hello_world/build \
             -DCMAKE_BUILD_TYPE=Release
           pixi run cmake --build momentum/examples/hello_world/build
 
+      - name: Run the installed tools without the build tree
+        run: |
+          # Installed tools must not need anything left in the build tree, such
+          # as a NO_INSTALL shared library they link: move the tree away first.
+          tools=$(grep '/bin/' build/default/cpp/release/install_manifest.txt)
+          mv build build.moved
+          trap 'mv build.moved build' EXIT
+          for tool in $tools; do
+            echo "$tool --help"
+            pixi run "$tool" --help > /dev/null
+          done
+
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats --verbose
+
+  momentum-single-threaded:
+    name: cpp-simd-opt-single-threaded-ubuntu
+    runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_EXTRAFILES: /tmp/native-cpu.txt
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record native CPU for ccache
+        run: |
+          lscpu | sed -n '/^Model name:/p;/^Flags:/p' > /tmp/native-cpu.txt
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          key: ${{ github.workflow }}-cpp-ubuntu-single-threaded
+          # ccache-action appends a timestamp when saving; restore keys are the timestamp-free prefixes.
+          restore-keys: |
+            ${{ github.workflow }}-cpp-ubuntu-single-threaded
+          max-size: 2G
+
+      - name: Reset ccache stats
+        run: ccache --zero-stats
+
+      - name: Set up pixi
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
+        with:
+          cache: true
+
+      - name: Build and test single-threaded Momentum
+        run: |
+          pixi run test_single_threaded
+
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats --verbose
+
   pymomentum:
     name: py-py312-ubuntu
     runs-on: ubuntu-latest
+    env:
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_EXTRAFILES: /tmp/native-cpu.txt
     steps:
       - name: Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Record native CPU for ccache
+        run: |
+          lscpu | sed -n '/^Model name:/p;/^Flags:/p' > /tmp/native-cpu.txt
+
+      - name: Set up ccache
+        uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          key: ${{ github.workflow }}-py312-ubuntu
+          # ccache-action appends a timestamp when saving; restore keys are the
+          # timestamp-free prefixes. Native CPU information belongs in
+          # CCACHE_EXTRAFILES so one archive can contain entries for multiple
+          # GitHub runner CPU variants while ccache still rejects objects built
+          # for a different -march=native expansion.
+          restore-keys: |
+            ${{ github.workflow }}-py312-ubuntu
+          max-size: 2G
+
+      - name: Reset ccache stats
+        run: ccache --zero-stats
 
       - name: Set up pixi
-        uses: prefix-dev/setup-pixi@a0af7a228712d6121d37aba47adf55c1332c9c2e # v0.9.5
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.9.5
         with:
           environments: py312
           cache: true
@@ -80,11 +183,15 @@ jobs:
 
       - name: Build Python API Doc
         run: |
-          pixi run -e py312 doc_py
+          pixi run -e py312 doc_py_no_build
 
       - name: Upload Python API Doc
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: python-api-doc
           path: build/python_api_doc
           retention-days: 7
+
+      - name: Print ccache stats
+        if: always()
+        run: ccache --show-stats --verbose

@@ -15,8 +15,10 @@
 #include <momentum/character/blend_shape.h>
 #include <momentum/character/character.h>
 #include <momentum/character/character_utility.h>
+#include <momentum/character/collision_geometry.h>
 #include <momentum/character/skeleton.h>
 #include <momentum/character/skeleton_state.h>
+#include <momentum/io/bvh/bvh_io.h>
 #include <momentum/io/fbx/fbx_io.h>
 #include <momentum/io/gltf/gltf_io.h>
 #include <momentum/io/legacy_json/legacy_json_io.h>
@@ -35,6 +37,7 @@
 #include <fmt/format.h>
 
 namespace mm = momentum;
+namespace py = pybind11;
 
 namespace {
 
@@ -56,6 +59,43 @@ mm::Character withBlendShapeImpl(
       blendShapePtr->modelSize(),
       c.mesh->vertices.size());
   return c.withBlendShape(blendShapePtr, nShapes < 0 ? INT_MAX : nShapes);
+}
+
+py::list collisionGeometryToPython(const mm::CollisionGeometry& collisionGeometry) {
+  py::list result;
+  for (const auto& primitive : collisionGeometry) {
+    if (primitive.type == mm::CollisionPrimitiveType::TaperedCapsule) {
+      result.append(py::cast(primitive.toTaperedCapsule()));
+    } else if (primitive.type == mm::CollisionPrimitiveType::Ellipsoid) {
+      result.append(py::cast(primitive.toEllipsoid()));
+    } else if (primitive.type == mm::CollisionPrimitiveType::Box) {
+      result.append(py::cast(primitive.toBox()));
+    } else {
+      MT_THROW(
+          "Unsupported collision primitive type while converting collision geometry to Python: {}",
+          static_cast<int>(primitive.type));
+    }
+  }
+  return result;
+}
+
+mm::CollisionGeometry collisionGeometryFromPython(const py::sequence& collisionGeometry) {
+  mm::CollisionGeometry result;
+  result.reserve(collisionGeometry.size());
+  for (const py::handle item : collisionGeometry) {
+    if (py::isinstance<mm::TaperedCapsule>(item)) {
+      result.emplace_back(item.cast<mm::TaperedCapsule>());
+    } else if (py::isinstance<mm::CollisionEllipsoid>(item)) {
+      result.emplace_back(item.cast<mm::CollisionEllipsoid>());
+    } else if (py::isinstance<mm::CollisionBox>(item)) {
+      result.emplace_back(item.cast<mm::CollisionBox>());
+    } else {
+      MT_THROW(
+          "Collision geometry entries must be TaperedCapsule, Ellipsoid, or Box; got {}",
+          py::str(py::type::handle_of(item)).cast<std::string>());
+    }
+  }
+  return result;
 }
 
 } // namespace
@@ -103,11 +143,21 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
   // - load_fbx_from_bytes(fbx_bytes, permissive)
   // - load_fbx_with_motion(fbxFilename, permissive, strip_namespaces)
   // - load_fbx_with_motion_from_bytes(fbx_bytes, permissive, strip_namespaces)
+  // - load_fbx_characters(fbxFilename, permissive, strip_namespaces)
+  // - load_fbx_characters_from_bytes(fbx_bytes, permissive, strip_namespaces)
+  // - load_fbx_characters_with_motion(fbxFilename, permissive, strip_namespaces)
+  // - load_fbx_characters_with_motion_from_bytes(fbx_bytes, permissive, strip_namespaces)
   // - load_gltf(path)
+  // - load_gltf_characters(path)
+  // - load_gltf_characters_from_bytes(gltf_bytes)
+  // - load_gltf_characters_with_motion(gltfFilename)
+  // - load_gltf_characters_with_motion_from_bytes(gltf_bytes)
   // - load_gltf_with_motion(gltfFilename)
   // - load_gltf_with_motion_from_bytes(gltf_bytes)
   // - load_gltf_with_motion_model_parameter_scales(path)
   // - load_gltf_with_motion_model_parameter_scales_from_bytes(gltf_bytes)
+  // - load_gltf_characters_with_skel_states(gltf_filename)
+  // - load_gltf_characters_with_skel_states_from_bytes(gltf_bytes)
   // - load_gltf_with_skel_states(path)
   // - load_gltf_with_skel_states_from_bytes(gltf_bytes)
   // - load_urdf(urdf_filename)
@@ -130,6 +180,14 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
             character.locators = locators;
             return character;
           }),
+          R"(Creates a character without a mesh.
+
+Use :meth:`with_mesh_and_skin_weights` to add a skinned mesh.
+
+:param name: Name of the character.
+:param skeleton: The character's :class:`Skeleton`.
+:param parameter_transform: The :class:`ParameterTransform` mapping model parameters to joint parameters.
+:param locators: Locators attached to the skeleton's joints.)",
           py::arg("name"),
           py::arg("skeleton"),
           py::arg("parameter_transform"),
@@ -181,7 +239,8 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
                 character.name,
                 character.inverseBindPose,
                 character.skinnedLocators,
-                character.metadata);
+                character.metadata,
+                character.physicalProperties);
           },
           "Adds mesh and skin weight to the character and return a new character instance",
           py::arg("mesh"),
@@ -204,7 +263,8 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
                 character.name,
                 character.inverseBindPose,
                 character.skinnedLocators,
-                character.metadata);
+                character.metadata,
+                character.physicalProperties);
           },
           "Returns a new character with the parameter limits set to the passed-in limits.",
           py::arg("parameter_limits"))
@@ -239,7 +299,8 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
                 character.name,
                 character.inverseBindPose,
                 character.skinnedLocators,
-                character.metadata);
+                character.metadata,
+                character.physicalProperties);
           },
           R"(Returns a new character with the passed-in locators.  If 'replace' is true, the existing locators are replaced, otherwise (the default) the new locators are appended to the existing ones.
 
@@ -291,7 +352,8 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
                 character.name,
                 character.inverseBindPose,
                 combinedSkinnedLocators,
-                character.metadata);
+                character.metadata,
+                character.physicalProperties);
           },
           R"(Returns a new character with the passed-in skinned locators.  If 'replace' is true, the existing skinned locators are replaced, otherwise (the default) the new skinned locators are appended to the existing ones.
 
@@ -300,6 +362,60 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
           )",
           py::arg("skinned_locators"),
           py::arg("replace") = false)
+      .def(
+          "with_metadata",
+          [](const mm::Character& character, const std::string& metadata) {
+            return momentum::Character(
+                character.skeleton,
+                character.parameterTransform,
+                character.parameterLimits,
+                character.locators,
+                character.mesh.get(),
+                character.skinWeights.get(),
+                character.collision.get(),
+                character.poseShapes.get(),
+                character.blendShape,
+                character.faceExpressionBlendShape,
+                character.name,
+                character.inverseBindPose,
+                character.skinnedLocators,
+                metadata,
+                character.physicalProperties);
+          },
+          R"(Returns a new character with the passed-in metadata string.
+
+          When the character is exported to FBX, the metadata string is written as a "metadata" property on the skeleton root node, so it is a convenient channel for attaching arbitrary key/value data (e.g. JSON-encoded) to an exported clip.
+
+          :param metadata: The metadata string to attach to the character.
+          )",
+          py::arg("metadata"))
+      .def(
+          "with_name",
+          [](const mm::Character& character, const std::string& name) {
+            return momentum::Character(
+                character.skeleton,
+                character.parameterTransform,
+                character.parameterLimits,
+                character.locators,
+                character.mesh.get(),
+                character.skinWeights.get(),
+                character.collision.get(),
+                character.poseShapes.get(),
+                character.blendShape,
+                character.faceExpressionBlendShape,
+                name,
+                character.inverseBindPose,
+                character.skinnedLocators,
+                character.metadata,
+                character.physicalProperties);
+          },
+          R"(Returns a new character with the passed-in name.
+
+          The name is written out as the character's root node name when the character is exported to glTF, and is read back into :attr:`name` when the file is loaded. Setting a meaningful name is therefore how a character keeps its identity across a glTF round trip.
+
+          :param name: The name to give the character.
+          )",
+          py::arg("name"))
       .def_readonly("name", &mm::Character::name, "The character's name.")
       .def_readonly("metadata", &mm::Character::metadata, "The character's metadata.")
       .def_readonly(
@@ -321,6 +437,10 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
           "skinned_locators",
           &mm::Character::skinnedLocators,
           "List of skinned locators on the mesh.")
+      .def_readwrite(
+          "physical_properties",
+          &mm::Character::physicalProperties,
+          "Joint-level mass, center-of-mass, and inertia data attached to the character joints.")
       .def_property_readonly(
           "mesh",
           [](const mm::Character& c) -> std::unique_ptr<mm::Mesh> {
@@ -331,7 +451,8 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
           "has_mesh",
           [](const mm::Character& c) -> bool {
             return static_cast<bool>(c.mesh) && static_cast<bool>(c.skinWeights);
-          })
+          },
+          "True if the character has both a mesh and skin weights.")
       .def_property_readonly(
           "skin_weights",
           [](const mm::Character& c) -> std::unique_ptr<mm::SkinWeights> {
@@ -361,14 +482,14 @@ void registerCharacterBindings(py::class_<mm::Character>& characterClass) {
           ":return: The character's :class:`BlendShapeBase` basis, if present, or None.")
       .def_property_readonly(
           "collision_geometry",
-          [](const mm::Character& c) -> mm::CollisionGeometry {
+          [](const mm::Character& c) -> py::list {
             if (c.collision) {
-              return *c.collision;
+              return collisionGeometryToPython(*c.collision);
             } else {
-              return {};
+              return py::list();
             }
           },
-          ":return: A list of :class:`TaperedCapsule` representing the character's collision geometry.")
+          ":return: A list of collision geometry primitives (:class:`TaperedCapsule`, :class:`Ellipsoid`, and :class:`Box` objects) representing the character's collision geometry.")
       .def(
           "with_blend_shape",
           &withBlendShapeImpl,
@@ -398,7 +519,9 @@ It can be used to solve for facial expressions.
           py::arg("n_shapes") = -1)
       .def(
           "with_collision_geometry",
-          [](const mm::Character& c, const std::vector<mm::TaperedCapsule>& collision_geometry) {
+          [](const mm::Character& c, const py::sequence& collision_geometry) {
+            const mm::CollisionGeometry collisionGeometry =
+                collisionGeometryFromPython(collision_geometry);
             return mm::Character(
                 c.skeleton,
                 c.parameterTransform,
@@ -406,14 +529,15 @@ It can be used to solve for facial expressions.
                 c.locators,
                 c.mesh.get(),
                 c.skinWeights.get(),
-                &collision_geometry,
+                &collisionGeometry,
                 c.poseShapes.get(),
                 c.blendShape,
                 c.faceExpressionBlendShape,
                 c.name,
                 c.inverseBindPose,
                 c.skinnedLocators,
-                c.metadata);
+                c.metadata,
+                c.physicalProperties);
           },
           "Returns a new :class:`Character` with the collision geometry replaced.")
       .def(
@@ -479,7 +603,11 @@ to compute their world-space positions given a skeleton state.
           py::arg("rest_positions") = std::optional<py::buffer>())
       .def(
           "scaled",
-          &momentum::scaleCharacter,
+          [](const momentum::Character& character,
+             float scale,
+             momentum::CharacterMassScale massScale) {
+            return momentum::scaleCharacter(character, scale, massScale);
+          },
           R"(Scale the character (mesh and skeleton) by the desired amount.
 
 Note that this primarily be used when transforming the character into different units; if you
@@ -488,8 +616,10 @@ simply want to apply an identity-specific scale to the character, you should use
 
 :return: a new :class:`Character` that has been scaled.
 :param character: The character to be scaled.
-:param scale: The scale to apply.)",
-          py::arg("scale"))
+:param scale: The length scale to apply.
+:param mass_scale: The physical mass scaling policy to apply.)",
+          py::arg("scale"),
+          py::arg("mass_scale") = momentum::CharacterMassScale::PreserveMass)
       .def(
           "transformed",
           [](const momentum::Character& character, const Eigen::Matrix4f& xform) {
@@ -549,19 +679,91 @@ Note: In practice, most limits are enforced on the model parameters, but momentu
       .def_static(
           "load_gltf_from_bytes",
           &loadGLTFCharacterFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
           R"(Load a character from a gltf byte array.
+
+If the file has more than one character, this returns the one with the most joints; use
+:meth:`load_gltf_characters` to load all of them.
 
 :param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
 :return: a valid :class:`Character`.
       )",
           py::arg("gltf_bytes"))
       .def_static(
+          "load_gltf_characters",
+          &loadGLTFCharactersFromFile,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character from a gltf file.
+
+Unlike :meth:`load_gltf`, which returns one character (the one with the most joints), this returns
+every character in the scene, in scene order. Each character gets its own rig (parameter transform,
+limits, parameter sets, pose constraints) from its root node; files without that copy have a single
+document-level rig, which every character then uses.
+
+:param path: A .gltf/.glb file; e.g. character_s0.glb.
+:return: A list of :class:`Character`, one per character in the scene.
+      )",
+          py::arg("path"))
+      .def_static(
+          "load_gltf_characters_from_bytes",
+          &loadGLTFCharactersFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character from a gltf byte array.
+
+This is the byte-array version of :meth:`load_gltf_characters`.
+
+:param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
+:return: A list of :class:`Character`, one per character in the scene.
+      )",
+          py::arg("gltf_bytes"))
+      .def_static(
+          "load_gltf_characters_with_motion",
+          &loadGLTFCharactersWithMotion,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character together with its own motion from a gltf file.
+
+Each character's motion, identity and timestamps are read from its root node, where
+:class:`GltfBuilder` stores them. A file with a single character, where no node stores a motion,
+falls back to the document-level motion. This is the multi-character counterpart of
+:meth:`load_gltf_with_motion`.
+
+:param gltf_filename: A .gltf/.glb file; e.g. character_s0.glb.
+:return: A tuple ``(characters, fps)`` where ``characters`` is a list of per-character tuples
+         ``(character, motion, identity, timestamps)``: ``character`` is a :class:`Character`,
+         ``motion`` is a numpy array of shape ``(n_frames, n_parameters)``, ``identity`` is a
+         joint-parameter vector (empty if the character has no stored identity), and ``timestamps``
+         is a list of per-frame timestamps (empty if the file stores none). ``fps`` is the
+         document-global frame rate shared by all characters.
+      )",
+          py::arg("gltf_filename"))
+      .def_static(
+          "load_gltf_characters_with_motion_from_bytes",
+          &loadGLTFCharactersWithMotionFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character together with its own motion from a gltf byte array.
+
+This is the byte-array version of :meth:`load_gltf_characters_with_motion`.
+
+:param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
+:return: A tuple ``(characters, fps)`` where ``characters`` is a list of per-character tuples
+         ``(character, motion, identity, timestamps)``: ``character`` is a :class:`Character`,
+         ``motion`` is a numpy array of shape ``(n_frames, n_parameters)``, ``identity`` is a
+         joint-parameter vector (empty if the character has no stored identity), and ``timestamps``
+         is a list of per-frame timestamps (empty if the file stores none). ``fps`` is the
+         document-global frame rate shared by all characters.
+      )",
+          py::arg("gltf_bytes"))
+      .def_static(
           "load_gltf_with_motion_from_bytes",
           &loadGLTFCharacterWithMotionFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
           R"(Load a character and motion from a gltf byte array.
 
+For a multi-character file, this returns the character with the most joints and that character's
+own motion; use :meth:`load_gltf_characters_with_motion` to load every character.
+
   :param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
-  :return: a valid :class:`Character`.
+  :return: a tuple ``(character, motion, identity, fps)``, as in :meth:`load_gltf_with_motion`.
         )",
           py::arg("gltf_bytes"))
       .def_static(
@@ -580,6 +782,9 @@ Use this function when you need the character structure, animation, and identity
 all expressed in model parameter space, which is the natural format for optimization and
 character posing.
 
+For a multi-character file, this returns the character with the most joints and that character's
+own motion; use :meth:`load_gltf_characters_with_motion` to load every character.
+
 :param gltf_filename: Path to the GLTF/GLB file to load.
 :return: A tuple (character, motion, model_identity, fps), where character is the loaded :class:`Character` object,
          motion is a numpy array of shape (numFrames, numAllModelParameters) with identity added to scale parameters,
@@ -590,6 +795,7 @@ character posing.
       .def_static(
           "load_gltf_with_motion_model_parameter_scales_from_bytes",
           &loadGLTFCharacterWithMotionModelParameterScalesFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
           R"(Load BOTH character (skeleton/mesh) and motion data from a gltf byte array,
 with model parameter scales instead of joint parameters.
 
@@ -624,6 +830,9 @@ motion's scale parameters.
           &loadFBXCharacterFromFile,
           py::call_guard<py::gil_scoped_release>(),
           R"(Load a character from an FBX file.  Optionally pass in a separate model definition and locators file.
+
+Without a model definition, the character has the rig that the file stores (see :class:`FbxBuilder`),
+or else an empty parameter transform.
 
 :param fbx_filename: .fbx file that contains the skeleton and skinned mesh; e.g. character_s0.fbx.
 :param model_filename: Configuration file that defines the parameter mappings and joint limits; e.g. character.cfg.
@@ -684,6 +893,94 @@ motion's scale parameters.
 :param load_blendshapes: If true, load blendshapes from the file.
 :param strip_namespaces: If true, strip namespaces from nodes
 :return: A valid :class:`Character`.)",
+          py::arg("fbx_bytes"),
+          py::arg("permissive") = false,
+          py::arg("load_blendshapes") = false,
+          py::arg("strip_namespaces") = true)
+      // loadFBXCharactersFromFile(fbxFilename)
+      .def_static(
+          "load_fbx_characters",
+          &loadFBXCharactersFromFile,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character of an FBX file.
+
+Unlike :meth:`load_fbx`, which merges the whole scene into one character, this returns one
+character per skeleton and one per unskinned mesh outside a skeleton, such as an object written by
+:meth:`FbxBuilder.add_animated_mesh`, which becomes a one-joint character. An unskinned mesh in a
+skeleton, such as one written by :meth:`FbxBuilder.add_rigid_body`, moves rigidly with the nearest
+joint above it. Each character has the rig that the file stores for it (see :class:`FbxBuilder`),
+or else an identity parameter transform. No animation is loaded.
+
+:param fbx_filename: .fbx file; e.g. scene.fbx.
+:param permissive: If true, load joints with unsupported rotation settings and skip a mesh that
+    belongs to no character, with a warning. If false, such a mesh makes the load fail.
+:param load_blendshapes: If true, load blendshapes from the file.
+:param strip_namespaces: If true, strip namespaces from nodes.
+:return: A ``list`` of :class:`Character`, in scene order.)",
+          py::arg("fbx_filename"),
+          py::arg("permissive") = false,
+          py::arg("load_blendshapes") = false,
+          py::arg("strip_namespaces") = true)
+      // loadFBXCharactersFromBytes(fbxBytes)
+      .def_static(
+          "load_fbx_characters_from_bytes",
+          &loadFBXCharactersFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character of an FBX byte array.
+
+Byte-array version of :meth:`load_fbx_characters`.
+
+:param fbx_bytes: An array of bytes in FBX format.
+:param permissive: If true, load joints with unsupported rotation settings and skip a mesh that
+    belongs to no character, with a warning. If false, such a mesh makes the load fail.
+:param load_blendshapes: If true, load blendshapes from the file.
+:param strip_namespaces: If true, strip namespaces from nodes.
+:return: A ``list`` of :class:`Character`, in scene order.)",
+          py::arg("fbx_bytes"),
+          py::arg("permissive") = false,
+          py::arg("load_blendshapes") = false,
+          py::arg("strip_namespaces") = true)
+      // loadFBXCharactersWithMotionFromFile(fbxFilename)
+      .def_static(
+          "load_fbx_characters_with_motion",
+          &loadFBXCharactersWithMotionFromFile,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character of an FBX file with its motion.
+
+Characters are those of :meth:`load_fbx_characters`. Each character's motion is read only from the
+curves on its own joints, with one motion per animation stack; the lists are index-aligned across
+characters, and a motion has no frames when its stack does not animate the character. Frame i of
+every motion is the pose at i / fps seconds, so the motions of one stack share their frame times;
+each motion ends at the last key on its character's own joints, so the motions of one stack can have
+different frame counts.
+
+:param fbx_filename: .fbx file; e.g. scene.fbx.
+:param permissive: If true, load joints with unsupported rotation settings and skip a mesh that
+    belongs to no character, with a warning. If false, such a mesh makes the load fail.
+:param load_blendshapes: If true, load blendshapes from the file.
+:param strip_namespaces: If true, strip namespaces from nodes.
+:return: A tuple ``(characters, fps)``. ``characters`` is a ``list`` of tuples
+         ``(character, motions)``, in scene order, where ``motions`` holds one numpy array of shape
+         ``(n_frames, n_joint_parameters)`` per animation stack. ``fps`` is the scene frame rate.)",
+          py::arg("fbx_filename"),
+          py::arg("permissive") = false,
+          py::arg("load_blendshapes") = false,
+          py::arg("strip_namespaces") = true)
+      // loadFBXCharactersWithMotionFromBytes(fbxBytes)
+      .def_static(
+          "load_fbx_characters_with_motion_from_bytes",
+          &loadFBXCharactersWithMotionFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load every character of an FBX byte array with its motion.
+
+Byte-array version of :meth:`load_fbx_characters_with_motion`.
+
+:param fbx_bytes: An array of bytes in FBX format.
+:param permissive: If true, load joints with unsupported rotation settings and skip a mesh that
+    belongs to no character, with a warning. If false, such a mesh makes the load fail.
+:param load_blendshapes: If true, load blendshapes from the file.
+:param strip_namespaces: If true, strip namespaces from nodes.
+:return: A tuple ``(characters, fps)``, as in :meth:`load_fbx_characters_with_motion`.)",
           py::arg("fbx_bytes"),
           py::arg("permissive") = false,
           py::arg("load_blendshapes") = false,
@@ -762,6 +1059,9 @@ For loading ONLY motion data without the character, use :meth:`pymomentum.geomet
 Note that motion can only be read from GLTF files saved using momentum, which stores model parameters
 in a custom extension. For GLTF files saved using other software, use :meth:`load_gltf_with_skel_states`.
 
+For a multi-character file, this returns the character with the most joints and that character's
+own motion; use :meth:`load_gltf_characters_with_motion` to load every character.
+
 :param gltf_filename: A .gltf file; e.g. character_s0.glb.
 :return: a tuple [Character, motion, identity, fps], where Character is the complete character object,
          motion is the motion matrix [nFrames x nParams], identity is a JointParameter at rest pose,
@@ -776,6 +1076,10 @@ in a custom extension. For GLTF files saved using other software, use :meth:`loa
 and doesn't require that the Character have a valid parameter transform.  Unlike :meth:`load_gltf_with_motion`, it does not
 support the proprietary momentum motion format for storing model parameters in GLB.
 
+For a multi-character file, this returns the character with the most joints, read from the first
+animation with a translation, rotation or scale channel on one of its joints; use
+:meth:`load_gltf_characters_with_skel_states` to load every character.
+
 :param gltf_bytes: The bytes of a gltf file.
 :return: a tuple [Character, skel_states, fps], where skel_states is the tensor [nFrames x nJoints x 8].
         )",
@@ -788,16 +1092,80 @@ support the proprietary momentum motion format for storing model parameters in G
 and doesn't require that the Character have a valid parameter transform.  Unlike :meth:`load_gltf_with_motion`, it does not
 support the proprietary momentum motion format for storing model parameters in GLB.
 
+For a multi-character file, this returns the character with the most joints, read from the first
+animation with a translation, rotation or scale channel on one of its joints; use
+:meth:`load_gltf_characters_with_skel_states` to load every character.
+
 :param gltf_filename: A .gltf file; e.g. character_s0.glb.
 :return: a tuple [Character, skel_states, timestamps], where skel_states is the tensor [n_frames x n_joints x 8] and timestamps is [n_frames]
           )",
           py::arg("gltf_filename"))
       .def_static(
+          "load_gltf_characters_with_skel_states",
+          &loadGLTFCharactersWithSkelStates,
+          R"(Load every character in a gltf file with its animation as skeleton states.
+
+Multi-character counterpart of :meth:`load_gltf_with_skel_states`. It reads the standard gltf
+animation channels, so it also works for files without momentum motion. Each character is read from
+the first animation with a translation, rotation or scale channel on one of its joints, and only
+from the channels that target its joints; a character that no such animation drives comes back with
+no frames.
+
+:param gltf_filename: A .gltf/.glb file; e.g. scene.glb.
+:return: A list of per-character tuples ``(character, skel_states, timestamps)``, in the order of
+         :meth:`load_gltf_characters`, where ``skel_states`` is a numpy array of shape
+         ``(n_frames, n_joints, 8)`` and ``timestamps`` is a list of per-frame times in seconds.
+          )",
+          py::arg("gltf_filename"))
+      .def_static(
+          "load_gltf_characters_with_skel_states_from_bytes",
+          &loadGLTFCharactersWithSkelStatesFromBytes,
+          R"(Load every character with its animation as skeleton states from a gltf byte array.
+
+This is the byte-array version of :meth:`load_gltf_characters_with_skel_states`.
+
+:param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
+:return: A list of per-character tuples ``(character, skel_states, timestamps)``, as in
+         :meth:`load_gltf_characters_with_skel_states`.
+          )",
+          py::arg("gltf_bytes"))
+      .def_static(
+          "load_gltf_characters_channel_motion",
+          &loadGLTFCharactersChannelMotion,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load the motion that the gltf animation channels give every character in a gltf file, as
+joint parameters.
+
+These are the skeleton states of :meth:`load_gltf_characters_with_skel_states` converted to joint
+parameters; each channel key is one frame. Files written by other tools keep their animation in
+these channels rather than in momentum's motion data.
+
+:param gltf_filename: A .gltf/.glb file; e.g. scene.glb.
+:return: One motion per character, in the order of :meth:`load_gltf_characters`: a numpy array of
+         shape ``(n_frames, n_joint_parameters)``, or ``None`` for a character that no channel
+         animates.
+          )",
+          py::arg("gltf_filename"))
+      .def_static(
+          "load_gltf_characters_channel_motion_from_bytes",
+          &loadGLTFCharactersChannelMotionFromBytes,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load the motion of the gltf animation channels of every character in a gltf byte array.
+
+This is the byte-array version of :meth:`load_gltf_characters_channel_motion`.
+
+:param gltf_bytes: A :class:`bytes` containing the GLTF JSON/messagepack data.
+:return: One motion per character, as in :meth:`load_gltf_characters_channel_motion`.
+          )",
+          py::arg("gltf_bytes"))
+      .def_static(
           "load_motion_timestamps",
           &loadMotionTimestamps,
           R"(Load per-frame timestamps from a gltf file.
 
-Load timestamps stored in the momentum extension (usually in microseconds).
+Load timestamps stored in the momentum extension (usually in microseconds). This reads the
+document-level motion, which in a multi-character file belongs to the character whose motion was
+added last; use :meth:`load_gltf_characters_with_motion` to get every character's timestamps.
 
 :param gltf_filename: A .gltf file; e.g. character_s0.glb.
 :return: A list of timestamps (int64), one per frame. Empty list if no timestamps found.
@@ -811,9 +1179,80 @@ Load timestamps stored in the momentum extension (usually in microseconds).
           py::call_guard<py::gil_scoped_release>(),
           R"(Load a character from a gltf file.
 
+If the file has more than one character, this returns the one with the most joints; use
+:meth:`load_gltf_characters` to load all of them.
+
 :param path: A .gltf file; e.g. character_s0.glb.
       )",
           py::arg("path"))
+      .def_static(
+          "load_bvh",
+          [](const std::string& path) { return mm::loadBvhCharacter(path); },
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load a character from a BVH (BioVision Hierarchy) file.
+
+The character has the skeleton of the file and an identity parameter transform (7 parameters per
+joint), and no mesh.
+
+:param path: A .bvh file; e.g. motion.bvh.
+:return: The character.
+      )",
+          py::arg("path"))
+      .def_static(
+          "load_bvh_with_motion",
+          &loadBVHCharacterWithMotion,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Load a character and its motion from a BVH (BioVision Hierarchy) file.
+
+:param path: A .bvh file; e.g. motion.bvh.
+:return: A tuple (character, motion, fps): the character as :meth:`load_bvh` returns it, its motion
+  in [n_frames x n_parameters] (model parameters of its identity parameter transform), and the
+  frame rate.
+      )",
+          py::arg("path"))
+      .def_static(
+          "save_bvh",
+          &saveBVHCharacterToFile,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Save a character and its motion to a BVH (BioVision Hierarchy) file.
+
+A BVH file stores a skeleton and its motion only: the mesh, locators, collision geometry, physical
+properties, metadata and joint scales of the character are not saved, with a warning. Joint
+pre-rotations are folded into the rotation channels.
+
+:param path: A .bvh export filename.
+:param character: A Character to be saved to the output file.
+:param fps: Frequency in frames per second.
+:param motion: [Optional] Model parameters in [n_frames x n_parameters]. Without a motion, the file
+  holds a single frame of zero model parameters.
+:param offsets: [Optional] Identity offsets in [(n_joints x n_parameters_per_joint)]. As in
+  :meth:`save_fbx`, the joint parameters are the parameter transform applied to the motion plus
+  these offsets, which take the place of the parameter transform's own offsets.
+      )",
+          py::arg("path"),
+          py::arg("character"),
+          py::arg("fps") = 120.f,
+          py::arg("motion") = std::optional<const Eigen::MatrixXf>{},
+          py::arg("offsets") = std::optional<const Eigen::VectorXf>{})
+      .def_static(
+          "save_bvh_with_joint_params",
+          &saveBVHCharacterToFileWithJointParams,
+          py::call_guard<py::gil_scoped_release>(),
+          R"(Save a character and its motion, given as joint parameters, to a BVH (BioVision Hierarchy) file.
+
+Like :meth:`save_bvh`, for joint-parameter motion such as the takes of
+:meth:`load_fbx_with_motion`, whatever the character's parameter transform is.
+
+:param path: A .bvh export filename.
+:param character: A Character to be saved to the output file.
+:param fps: Frequency in frames per second.
+:param joint_params: [Optional] Joint parameters in [n_frames x (n_joints x
+  n_parameters_per_joint)]. Without them, the file holds a single frame of zero joint parameters.
+      )",
+          py::arg("path"),
+          py::arg("character"),
+          py::arg("fps") = 120.f,
+          py::arg("joint_params") = std::optional<const Eigen::MatrixXf>{})
       // loadURDFCharacterFromFile(urdfPath)
       .def_static(
           "load_urdf",

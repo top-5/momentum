@@ -12,6 +12,7 @@
 #include <momentum/camera/camera.h>
 #include <momentum/character/character.h>
 #include <momentum/character/skeleton_state.h>
+#include <momentum/rasterizer/geometry.h>
 #include <momentum/rasterizer/rasterizer.h>
 #include <momentum/rasterizer/text_rasterizer.h>
 
@@ -21,6 +22,7 @@
 #include <Eigen/Core>
 
 #include <optional>
+#include <tuple>
 #include <utility>
 
 namespace py = pybind11;
@@ -48,25 +50,33 @@ PYBIND11_MODULE(renderer, m) {
           [](const momentum::rasterizer::PhongMaterial& mat) { return mat.diffuseColor; },
           [](momentum::rasterizer::PhongMaterial& mat, const Eigen::Vector3f& color) {
             mat.diffuseColor = color;
-          })
+          },
+          "RGB diffuse (base) color.")
       .def_property(
           "specular_color",
           [](const momentum::rasterizer::PhongMaterial& mat) { return mat.specularColor; },
           [](momentum::rasterizer::PhongMaterial& mat, const Eigen::Vector3f& color) {
             mat.specularColor = color;
-          })
+          },
+          "RGB color of specular highlights.")
       .def_property(
           "emissive_color",
           [](const momentum::rasterizer::PhongMaterial& mat) { return mat.emissiveColor; },
           [](momentum::rasterizer::PhongMaterial& mat, const Eigen::Vector3f& color) {
             mat.emissiveColor = color;
-          })
+          },
+          "RGB emissive (self-illumination) color.")
       .def_property(
           "specular_exponent",
           [](const momentum::rasterizer::PhongMaterial& mat) { return mat.specularExponent; },
           [](momentum::rasterizer::PhongMaterial& mat, const float exponent) {
             mat.specularExponent = exponent;
-          })
+          },
+          "Specular exponent; higher values give sharper highlights.")
+      .def_property_readonly(
+          "has_texture_map",
+          &momentum::rasterizer::PhongMaterial::hasTextureMap,
+          "Whether this material contains an embedded NumPy texture map.")
       .def(py::init<>())
       .def(
           py::init(
@@ -137,25 +147,28 @@ PYBIND11_MODULE(renderer, m) {
       "A light source for 3D rendering supporting point, directional, and ambient lighting. "
       "Point lights emit from a specific position, directional lights simulate distant sources "
       "like the sun, and ambient lights provide uniform illumination from all directions.")
-      .def(py::init<>())
+      .def(py::init<>(), "Creates a white point light at the origin.")
       .def_property(
           "position",
           [](const momentum::rasterizer::Light& light) { return light.position; },
           [](momentum::rasterizer::Light& light, const Eigen::Vector3f& position) {
             light.position = position;
-          })
+          },
+          "Position of a point light, or direction of a directional light.  Unused for ambient lights.")
       .def_property(
           "color",
           [](const momentum::rasterizer::Light& light) { return light.color; },
           [](momentum::rasterizer::Light& light, const Eigen::Vector3f& color) {
             light.color = color;
-          })
+          },
+          "RGB color intensity of the light.")
       .def_property(
           "type",
           [](const momentum::rasterizer::Light& light) { return light.type; },
           [](momentum::rasterizer::Light& light, const momentum::rasterizer::LightType& type) {
             light.type = type;
-          })
+          },
+          "The :class:`LightType` of the light.")
       .def(
           "__repr__",
           [](const momentum::rasterizer::Light& self) {
@@ -187,6 +200,10 @@ PYBIND11_MODULE(renderer, m) {
             return momentum::rasterizer::createPointLight(
                 position, color.value_or(Eigen::Vector3f::Ones()));
           },
+          R"(Creates a point light.
+
+:param position: Position of the light.
+:param color: RGB color intensity of the light.  Defaults to white.)",
           py::arg("position"),
           py::arg("color") = std::optional<Eigen::Vector3f>{})
       .def_static(
@@ -195,6 +212,10 @@ PYBIND11_MODULE(renderer, m) {
             return momentum::rasterizer::createDirectionalLight(
                 direction, color.value_or(Eigen::Vector3f::Ones()));
           },
+          R"(Creates a directional light, e.g. to simulate sunlight.
+
+:param direction: Direction of the light; normalized internally.
+:param color: RGB color intensity of the light.  Defaults to white.)",
           py::arg("direction"),
           py::arg("color") = std::optional<Eigen::Vector3f>{})
       .def_static(
@@ -203,6 +224,9 @@ PYBIND11_MODULE(renderer, m) {
             return momentum::rasterizer::createAmbientLight(
                 color.value_or(Eigen::Vector3f::Ones()));
           },
+          R"(Creates an ambient light that illuminates all surfaces uniformly.
+
+:param color: RGB color intensity of the light.  Defaults to white.)",
           py::arg("color") = std::optional<Eigen::Vector3f>{})
       .def(
           "transform",
@@ -218,7 +242,7 @@ PYBIND11_MODULE(renderer, m) {
       R"(Create a camera that roughly faces the body (default: face the front of the body).  If you pass in multiple frames of animation, the camera will ensure all frames are visible.
 
 :param character: Character to use.
-:param skeleton_states: numpy.ndarray of skeleton states with shape (nJoints, 8), (nBatch, nJoints, 8), or (nBatch, nFrames, nJoints, 8). Each joint has 8 values: (tx, ty, tz, rx, ry, rz, rw, s) representing translation, quaternion rotation (x, y, z, w), and uniform scale.
+:param skeleton_states: numpy.ndarray of skeleton states with shape (nJoints, 8) or (nFrames, nJoints, 8). Each joint has 8 values: (tx, ty, tz, rx, ry, rz, rw, s) representing translation, quaternion rotation (x, y, z, w), and uniform scale.
 :param image_height: Height of the target image.
 :param image_width: Width of the target image.
 :param focal_length_mm: 35mm-equivalent focal length; e.g. focal_length_mm=50 corresponds to a "normal" lens.  Specified in millimeters because this is what photographers use.
@@ -226,6 +250,29 @@ PYBIND11_MODULE(renderer, m) {
 :param camera_angle: what direction the camera looks at the body. default: 0, looking at front of body. pi/2: at left side of body.
 :return: a :class:`Camera`.)",
       py::arg("character"),
+      py::arg("skeleton_states"),
+      py::arg("image_height"),
+      py::arg("image_width"),
+      py::arg("focal_length_mm") = 50.0f,
+      py::arg("horizontal") = false,
+      py::arg("camera_angle") = 0.0f);
+
+  m.def(
+      "create_camera_for_characters",
+      &createCameraForCharacters,
+      R"(Create a camera that keeps several characters in view, e.g. every character of a multi-character file.
+
+The camera faces the first character that :meth:`create_camera_for_body` can face (a character with one of its spine or wrist joints), as :meth:`create_camera_for_body` does.  If no character has one of these joints, for example an object or a hand model with other joint names, the camera looks along the world -Z axis with the world Y axis up.  The camera then moves so that every frame of every character is in view: the skinned mesh of a character with a mesh and skin weights, otherwise its joints.
+
+:param characters: List of :class:`pymomentum.geometry.Character` to keep in view.
+:param skeleton_states: List with one numpy.ndarray of skeleton states per character, with shape (nJoints, 8) or (nFrames, nJoints, 8); the number of frames can differ between characters.  Each joint has 8 values: (tx, ty, tz, rx, ry, rz, rw, s) representing translation, quaternion rotation (x, y, z, w), and uniform scale.
+:param image_height: Height of the target image.
+:param image_width: Width of the target image.
+:param focal_length_mm: 35mm-equivalent focal length; e.g. focal_length_mm=50 corresponds to a "normal" lens.  Specified in millimeters because this is what photographers use.
+:param horizontal: When the camera faces a body, whether to place it horizontally, assuming the Y axis is the world up direction.
+:param camera_angle: Rotation of the view direction about the camera up axis, in radians.  When the camera faces a body, 0 looks at the front of the body and pi/2 at its left side.
+:return: a :class:`Camera`.)",
+      py::arg("characters"),
       py::arg("skeleton_states"),
       py::arg("image_height"),
       py::arg("image_width"),
@@ -329,6 +376,32 @@ Notes:
       py::arg("near_clip") = 0.1f,
       py::arg("depth_offset") = 0.0f,
       py::arg("image_offset") = std::optional<Eigen::Vector2f>{});
+
+  m.def(
+      "_rasterize_meshes",
+      &rasterizeMeshes,
+      R"(Rasterize a batch of meshes in parallel for :mod:`pymomentum.torch.renderer`.
+
+:param vertex_positions: Contiguous float32 positions with shape ``(batch, n_vertices, 3)``.
+:param triangles: Shared contiguous int32 triangle indices with shape ``(n_triangles, 3)``.
+:param camera: Camera shared by every batch entry.
+:param z_buffer: Batched float32 depth buffer with shape ``(batch, height, width)``.
+:param triangle_index_buffer: Optional batched int32 triangle-index buffer with matching shape and strides.
+:param model_matrix: Optional model transformation matrix shared by every batch entry.
+:param back_face_culling: Whether to discard back-facing triangles.
+:param near_clip: Per-pixel near clipping distance.
+:param depth_offset: Value added to rasterized depth before depth testing.
+)",
+      py::arg("vertex_positions"),
+      py::arg("triangles"),
+      py::arg("camera"),
+      py::arg("z_buffer"),
+      py::arg("triangle_index_buffer") = std::optional<pybind11::buffer>{},
+      py::kw_only(),
+      py::arg("model_matrix") = std::optional<Eigen::Matrix4f>{},
+      py::arg("back_face_culling") = true,
+      py::arg("near_clip") = 0.1f,
+      py::arg("depth_offset") = 0.0f);
 
   m.def(
       "rasterize_wireframe",
@@ -555,6 +628,90 @@ has two radius values, one for the start and end of the capsule, and the ends of
       py::arg("length_subdivisions") = 16,
       py::arg("radius_subdivisions") = 16);
 
+  m.def(
+      "create_sphere_mesh",
+      &momentum::rasterizer::makeSphere,
+      R"(Create the canonical triangle mesh used to rasterize spheres.
+
+:param subdivision_level: Number of recursive icosphere subdivisions.
+:return: A :class:`pymomentum.geometry.Mesh` centered at the origin with unit radius.
+)",
+      py::arg("subdivision_level") = 2);
+
+  m.def(
+      "create_arrow_mesh",
+      [](int lengthSubdivisions, int radiusSubdivisions) {
+        return momentum::rasterizer::makeArrow(
+            radiusSubdivisions, lengthSubdivisions, 0.05f, 0.2f, 0.4f, 0.6f);
+      },
+      R"(Create the canonical triangle mesh used to rasterize transform axes.
+
+The arrow points along its local positive x axis and has unit total length.
+
+:param length_subdivisions: Number of subdivisions along the arrow shaft.
+:param radius_subdivisions: Number of subdivisions around the arrow radius.
+:return: A :class:`pymomentum.geometry.Mesh` in canonical arrow coordinates.
+)",
+      py::arg("length_subdivisions") = 16,
+      py::arg("radius_subdivisions") = 16);
+
+  m.def(
+      "create_capsule_mesh",
+      [](int lengthSubdivisions,
+         int radiusSubdivisions,
+         float startRadius,
+         float endRadius,
+         float length) {
+        return momentum::rasterizer::makeCapsule(
+            radiusSubdivisions, lengthSubdivisions, startRadius, endRadius, length);
+      },
+      R"(Create the canonical triangle mesh used to rasterize capsules.
+
+The capsule extends along its local x axis with independently sized spherical ends.
+
+:param length_subdivisions: Number of subdivisions along the central body.
+:param radius_subdivisions: Number of subdivisions around the capsule radius.
+:param start_radius: Radius of the spherical cap at local x zero.
+:param end_radius: Radius of the spherical cap at the other end.
+:param length: Distance between the centers of the two spherical ends.
+:return: A :class:`pymomentum.geometry.Mesh` in capsule-local coordinates.
+)",
+      py::arg("length_subdivisions") = 16,
+      py::arg("radius_subdivisions") = 16,
+      py::arg("start_radius") = 1.0f,
+      py::arg("end_radius") = 1.0f,
+      py::arg("length") = 1.0f);
+
+  m.def(
+      "create_cylinder_mesh",
+      [](int lengthSubdivisions, int radiusSubdivisions) {
+        return momentum::rasterizer::makeCylinder(radiusSubdivisions, lengthSubdivisions);
+      },
+      R"(Create the canonical triangle mesh used to rasterize cylinders.
+
+The cylinder extends from zero to one along its local x axis and has unit radius.
+
+:param length_subdivisions: Number of subdivisions along the cylinder length.
+:param radius_subdivisions: Number of subdivisions around the cylinder radius.
+:return: A :class:`pymomentum.geometry.Mesh` in canonical cylinder coordinates.
+)",
+      py::arg("length_subdivisions") = 16,
+      py::arg("radius_subdivisions") = 16);
+
+  m.def(
+      "create_octahedron_mesh",
+      [](float radius, float midFraction) {
+        return std::get<0>(momentum::rasterizer::makeOctahedron(radius, midFraction));
+      },
+      R"(Create the canonical two-pyramid mesh used for skeleton bones.
+
+:param radius: Half-width of the shared pyramid base relative to the local x-axis length.
+:param mid_fraction: Position of the shared base along the local x axis.
+:return: A :class:`pymomentum.geometry.Mesh` extending from zero to one along x.
+)",
+      py::arg("radius") = 0.15f,
+      py::arg("mid_fraction") = 0.1f);
+
   py::enum_<SkeletonStyle>(
       m,
       "SkeletonStyle",
@@ -665,6 +822,48 @@ See detailed notes under :meth:`rasterize_mesh`, above.
       py::arg("depth_offset") = 0.0f,
       py::arg("image_offset") = std::optional<Eigen::Vector2f>{},
       py::arg("wireframe_color") = std::optional<Eigen::Vector3f>{});
+
+  m.def(
+      "rasterize_characters",
+      &rasterizeCharacters,
+      R"(Rasterize several posed characters, e.g. every character of a multi-character file, onto the same RGB+depth buffer.
+
+Each character is rasterized as :meth:`rasterize_character` rasterizes one, so each pixel shows the nearest character.  The index buffers tell which character covers each pixel, and which vertex and triangle of that character's mesh.
+
+:param characters: List of :class:`pymomentum.geometry.Character` to rasterize; each needs a mesh and skin weights.
+:param skeleton_states: List with one skeleton state (nJoints, 8) per character.
+:param camera: Camera to render from.
+:param z_buffer: Z-buffer to render geometry onto; can be reused for multiple renders.
+:param rgb_buffer: RGB-buffer to render geometry onto; can be reused for multiple renders.
+:param surface_normals_buffer: Optional buffer to rasterize the surface normals to.
+:param character_index_buffer: Optional buffer (see :meth:`create_index_buffer`) to rasterize the index in ``characters`` of the character that covers each pixel to.  Pixels that no character covers keep their value.
+:param vertex_index_buffer: Optional buffer to rasterize the vertex indices to; each index is in the mesh of the character in ``character_index_buffer``.
+:param triangle_index_buffer: Optional buffer to rasterize the triangle indices to; each index is in the mesh of the character in ``character_index_buffer``.
+:param materials: Optional list with one material per character; the default material is used when not given.
+:param lights: Lights to use in renderering, in world-space.  If none are given, a default light setup is used.
+:param model_matrix: Additional matrix to apply to every character.  Unlike the camera transforms, it is allowed to have scaling and/or shearing.
+:param back_face_culling: Enable back-face culling (speeds up the render).
+:param near_clip: Clip any triangles closer than this depth.  Defaults to 0.1.
+:param depth_offset: Offset the depth values.  Nonzero values can be used to render something slightly in front of something else and avoid depth fighting.  Defaults to 0.
+:param image_offset: Offset by (x, y) pixels in image space.
+)",
+      py::arg("characters"),
+      py::arg("skeleton_states"),
+      py::arg("camera"),
+      py::arg("z_buffer"),
+      py::arg("rgb_buffer") = std::optional<pybind11::buffer>{},
+      py::kw_only(),
+      py::arg("surface_normals_buffer") = std::optional<pybind11::buffer>{},
+      py::arg("character_index_buffer") = std::optional<pybind11::buffer>{},
+      py::arg("vertex_index_buffer") = std::optional<pybind11::buffer>{},
+      py::arg("triangle_index_buffer") = std::optional<pybind11::buffer>{},
+      py::arg("materials") = std::optional<std::vector<momentum::rasterizer::PhongMaterial>>{},
+      py::arg("lights") = std::optional<std::vector<momentum::rasterizer::Light>>{},
+      py::arg("model_matrix") = std::optional<Eigen::Matrix4f>{},
+      py::arg("back_face_culling") = true,
+      py::arg("near_clip") = 0.1f,
+      py::arg("depth_offset") = 0.0f,
+      py::arg("image_offset") = std::optional<Eigen::Vector2f>{});
 
   m.def(
       "rasterize_checkerboard",

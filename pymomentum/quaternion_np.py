@@ -130,6 +130,61 @@ def inverse(q: NDArray) -> NDArray:
     return conjugate(q) / np.maximum((q * q).sum(axis=-1, keepdims=True), 1e-7)
 
 
+def angular_distance(q0: NDArray, q1: NDArray) -> NDArray:
+    """
+    Compute the geodesic angle, in radians, between two orientations.
+
+    Returns the rotation angle of the relative rotation ``q0^{-1} * q1`` along
+    the shorter arc, so the result lies in ``[0, pi]``. Uses the numerically
+    robust ``2 * atan2(|vec|, |w|)`` form rather than ``arccos``, which loses
+    precision for small angles. Inputs are assumed normalized. Convert to
+    degrees with :func:`numpy.degrees` if needed.
+
+    Vectorized over leading dimensions: for inputs of shape ``[..., 4]`` the
+    result has shape ``[...]``.
+
+    :param q0: A normalized quaternion ((x, y, z), w)).
+    :param q1: A normalized quaternion ((x, y, z), w)).
+    :return: The angle between ``q0`` and ``q1`` in radians.
+    """
+    check(q0)
+    check(q1)
+    rel = multiply_assume_normalized(conjugate(q0), q1)
+    vec_norm = np.linalg.norm(rel[..., 0:3], axis=-1)
+    return 2.0 * np.arctan2(vec_norm, np.abs(rel[..., 3]))
+
+
+def align_z_with(direction: NDArray) -> NDArray:
+    """
+    Return an xyzw quaternion that rotates the +Z axis onto *direction*.
+
+    The returned quaternion represents the shortest-arc rotation from ``[0, 0, 1]``
+    to the normalized direction vector. Useful for orienting Z-aligned primitives
+    (capsules, cylinders) along an arbitrary world-space direction.
+
+    :param direction: A 3D direction vector. Normalized internally; a near-zero
+        vector returns the identity quaternion.
+    :return: A normalized xyzw quaternion.
+    """
+    direction = np.asarray(direction, dtype=np.float64)
+    norm = float(np.linalg.norm(direction))
+    if norm <= 1e-12:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+    z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    target = direction / norm
+    dot = float(np.dot(z_axis, target))
+    if dot > 1.0 - 1e-10:
+        return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+    if dot < -1.0 + 1e-10:
+        # 180-degree flip from +Z; use +X as the rotation axis.
+        return np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+
+    xyz = np.cross(z_axis, target)
+    q = np.array([xyz[0], xyz[1], xyz[2], 1.0 + dot], dtype=np.float64)
+    return q / np.linalg.norm(q)
+
+
 def _get_nonzero_denominator(d: NDArray, eps: float) -> NDArray:
     near_zeros = np.abs(d) < eps
     d = d * (~near_zeros)
@@ -334,7 +389,7 @@ def euler_zyx_to_quaternion(euler_zyx: NDArray) -> NDArray:
     return np.stack((x, y, z, w), axis=-1)
 
 
-def from_rotation_matrix(matrices: NDArray, eta: float = 1e-6) -> NDArray:
+def from_rotation_matrix(matrices: NDArray) -> NDArray:
     """
     Convert a rotation matrix to a quaternion using numerically stable method.
 
@@ -343,7 +398,6 @@ def from_rotation_matrix(matrices: NDArray, eta: float = 1e-6) -> NDArray:
     stability across all rotation matrix configurations.
 
     :parameter matrices: An array of shape (..., 3, 3) representing the rotation matrices.
-    :parameter eta: Numerical precision threshold (unused, kept for compatibility).
     :return: An array of shape (..., 4) representing the quaternions in ((x, y, z), w) format.
     """
     m = matrices

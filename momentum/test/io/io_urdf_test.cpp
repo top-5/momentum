@@ -5,16 +5,24 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-#include "momentum/io/urdf/urdf_io.h"
-#include "momentum/io/urdf/urdf_mesh_io.h"
-#include "momentum/test/character/character_helpers.h"
-#include "momentum/test/character/character_helpers_gtest.h"
-#include "momentum/test/io/io_helpers.h"
+#include <momentum/character/skeleton_state.h>
+#include <momentum/io/gltf/gltf_io.h>
+#include <momentum/io/urdf/urdf_io.h>
+#include <momentum/io/urdf/urdf_mesh_io.h>
+#include <momentum/math/constants.h>
+#include <momentum/test/character/character_helpers.h>
+#include <momentum/test/character/character_helpers_gtest.h>
+#include <momentum/test/io/io_helpers.h>
 
 #include <gtest/gtest.h>
+#include <Eigen/Geometry>
 
 #include <array>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <sstream>
+#include <tuple>
 
 using namespace momentum;
 
@@ -34,6 +42,99 @@ void expectColorEq(const Eigen::Vector3b& actual, const Eigen::Vector3b& expecte
   EXPECT_EQ(static_cast<int>(actual.z()), static_cast<int>(expected.z()));
 }
 
+void expectPhysicalPropertiesJointMatches(
+    const Character& character,
+    const JointPhysicalProperties& properties) {
+  ASSERT_LT(properties.jointIndex, character.skeleton.joints.size());
+  EXPECT_EQ(character.skeleton.getJointIdByName(properties.jointName), properties.jointIndex);
+  EXPECT_EQ(character.skeleton.joints.at(properties.jointIndex).name, properties.jointName);
+}
+
+std::string urdfWithFixedMixedInertialLinks() {
+  return R"(
+    <?xml version="1.0"?>
+    <robot name="test_robot">
+      <link name="base_link">
+        <inertial>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <mass value="2.0"/>
+          <inertia ixx="0.10" ixy="0.00" ixz="0.00" iyy="0.20" iyz="0.00" izz="0.30"/>
+        </inertial>
+      </link>
+      <link name="middle_link"/>
+      <link name="tip_link">
+        <inertial>
+          <origin xyz="0 0 0.01" rpy="0 0 0"/>
+          <mass value="1.0"/>
+          <inertia ixx="0.01" ixy="0.00" ixz="0.00" iyy="0.02" iyz="0.00" izz="0.03"/>
+        </inertial>
+      </link>
+      <joint name="joint1" type="fixed">
+        <parent link="base_link"/>
+        <child link="middle_link"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+      </joint>
+      <joint name="joint2" type="fixed">
+        <parent link="middle_link"/>
+        <child link="tip_link"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+      </joint>
+    </robot>
+  )";
+}
+
+std::string urdfWithRevoluteMixedInertialLinks() {
+  return R"(
+    <?xml version="1.0"?>
+    <robot name="test_robot">
+      <link name="base_link">
+        <inertial>
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <mass value="2.0"/>
+          <inertia ixx="0.10" ixy="0.00" ixz="0.00" iyy="0.20" iyz="0.00" izz="0.30"/>
+        </inertial>
+      </link>
+      <link name="middle_link"/>
+      <link name="tip_link">
+        <inertial>
+          <origin xyz="0 0 0.01" rpy="0 0 0"/>
+          <mass value="1.0"/>
+          <inertia ixx="0.01" ixy="0.00" ixz="0.00" iyy="0.02" iyz="0.00" izz="0.03"/>
+        </inertial>
+      </link>
+      <joint name="joint1" type="fixed">
+        <parent link="base_link"/>
+        <child link="middle_link"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+      </joint>
+      <joint name="joint2" type="revolute">
+        <parent link="middle_link"/>
+        <child link="tip_link"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-1.0" upper="1.0" effort="100" velocity="1"/>
+      </joint>
+    </robot>
+  )";
+}
+
+void expectVectorNear(
+    const Eigen::Vector3f& actual,
+    const Eigen::Vector3f& expected,
+    float tolerance = 1e-5f) {
+  EXPECT_LE((actual - expected).norm(), tolerance)
+      << "actual: " << actual.transpose() << ", expected: " << expected.transpose();
+}
+
+void expectQuaternionNear(
+    const Eigen::Quaternionf& actual,
+    const Eigen::Quaternionf& expected,
+    float tolerance = 1e-5f) {
+  EXPECT_LE(actual.angularDistance(expected), tolerance)
+      << "actual: " << actual.coeffs().transpose()
+      << ", expected: " << expected.coeffs().transpose();
+}
+
 TEST(IoUrdfTest, LoadCharacter) {
   auto urdfPath = getTestFilePath("character.urdf");
   if (!urdfPath.has_value()) {
@@ -42,7 +143,7 @@ TEST(IoUrdfTest, LoadCharacter) {
 
   const auto& character = loadUrdfCharacter(*urdfPath);
   const auto& skeleton = character.skeleton;
-  EXPECT_EQ(skeleton.joints.size(), 45);
+  EXPECT_EQ(skeleton.joints.size(), 46);
   EXPECT_EQ(skeleton.joints[0].name, "b_root");
   EXPECT_EQ(skeleton.joints[0].parent, kInvalidIndex);
   EXPECT_TRUE(skeleton.joints[0].preRotation.isApprox(Quaternionf::Identity()));
@@ -64,6 +165,49 @@ TEST(IoUrdfTest, LoadCharacter) {
   EXPECT_EQ(parameterLimits[0].data.minMax.parameterIndex, 6); // the first joint parameter
   EXPECT_FLOAT_EQ(parameterLimits[0].data.minMax.limits[0], -2.095);
   EXPECT_FLOAT_EQ(parameterLimits[0].data.minMax.limits[1], 0.785);
+}
+
+TEST(IoUrdfTest, LoadCharacterWithOffAxisJoint) {
+  auto urdfPath = getTestFilePath("character.urdf");
+  if (!urdfPath.has_value()) {
+    GTEST_SKIP() << "Environment variable 'TEST_MOMENTUM_MODELS_PATH' is not set.";
+  }
+
+  const auto character = loadUrdfCharacter(*urdfPath);
+  const auto& skeleton = character.skeleton;
+  const auto axisJointId = skeleton.getJointIdByName("head_rz_urdf_axis");
+  const auto headJointId = skeleton.getJointIdByName("b_head");
+  const auto neckJointId = skeleton.getJointIdByName("b_neck0");
+  ASSERT_NE(axisJointId, kInvalidIndex);
+  ASSERT_NE(headJointId, kInvalidIndex);
+  ASSERT_NE(neckJointId, kInvalidIndex);
+  EXPECT_EQ(skeleton.joints.at(axisJointId).parent, neckJointId);
+  EXPECT_EQ(skeleton.joints.at(headJointId).parent, axisJointId);
+
+  const auto headParamId = character.parameterTransform.getParameterIdByName("head_rz");
+  ASSERT_NE(headParamId, kInvalidIndex);
+  EXPECT_FLOAT_EQ(
+      character.parameterTransform.transform.coeff(
+          axisJointId * kParametersPerJoint + RX, headParamId),
+      1.0f);
+  EXPECT_FALSE(
+      character.parameterTransform.activeJointParams[headJointId * kParametersPerJoint + RX]);
+
+  ModelParameters modelParams(
+      Eigen::VectorXf::Zero(character.parameterTransform.numAllModelParameters()));
+  constexpr float kHeadAngle = 0.2f;
+  modelParams[headParamId] = kHeadAngle;
+  const SkeletonStateT<float> state(
+      character.parameterTransform.apply(modelParams), skeleton, false);
+  const Transform relative = state.jointState.at(neckJointId).transform.inverse() *
+      state.jointState.at(headJointId).transform;
+
+  expectVectorNear(relative.translation, Eigen::Vector3f(8.7f, 0.0f, 0.0f));
+  const Eigen::Quaternionf originRotation(Eigen::AngleAxisf(-0.292f, Eigen::Vector3f::UnitZ()));
+  const Eigen::Vector3f headAxis = Eigen::Vector3f(1.0f, 0.0f, 1.0f).normalized();
+  const Eigen::Quaternionf expectedRotation =
+      originRotation * Eigen::Quaternionf(Eigen::AngleAxisf(kHeadAngle, headAxis));
+  expectQuaternionNear(relative.rotation, expectedRotation);
 }
 
 // Test that the existing character.urdf (which has no visual meshes) still works
@@ -189,6 +333,302 @@ TEST(IoUrdfTest, LoadUrdfWithPrimitiveVisuals) {
     EXPECT_EQ(character.skinWeights->index(i, 0), 1);
     EXPECT_FLOAT_EQ(character.skinWeights->weight(i, 0), 1.0f);
   }
+}
+
+TEST(IoUrdfTest, LoadUrdfWithInertialPhysicalProperties) {
+  constexpr float kBaseInertiaRotationZ = pi<float>() / 2.0f;
+  std::ostringstream urdfContent;
+  urdfContent << R"(
+    <?xml version="1.0"?>
+    <robot name="test_robot">
+      <link name="base_link">
+        <inertial>
+          <origin xyz="0.01 0.02 0.03" rpy="0 0 )"
+              << std::setprecision(std::numeric_limits<float>::max_digits10)
+              << kBaseInertiaRotationZ << R"("/>
+          <mass value="2.5"/>
+          <inertia ixx="0.10" ixy="0.01" ixz="0.02" iyy="0.20" iyz="0.03" izz="0.30"/>
+        </inertial>
+      </link>
+      <link name="child_link">
+        <inertial>
+          <origin xyz="-0.10 0.00 0.25" rpy="0 0 0"/>
+          <mass value="1.25"/>
+          <inertia ixx="0.04" ixy="0.00" ixz="0.00" iyy="0.05" iyz="0.00" izz="0.06"/>
+        </inertial>
+      </link>
+      <joint name="joint1" type="fixed">
+        <parent link="base_link"/>
+        <child link="child_link"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto urdfString = urdfContent.str();
+  const auto bytes = std::as_bytes(std::span(urdfString));
+  const auto character = loadUrdfCharacter(bytes);
+
+  ASSERT_EQ(character.physicalProperties.size(), 2);
+  const auto& base = character.physicalProperties.at(0);
+  EXPECT_EQ(base.jointName, "base_link");
+  EXPECT_EQ(base.jointIndex, 0);
+  expectPhysicalPropertiesJointMatches(character, base);
+  EXPECT_FLOAT_EQ(base.mass, 2.5f);
+  const Eigen::Vector3f expectedBaseCenterOfMassOffset(1.0f, 2.0f, 3.0f);
+  EXPECT_TRUE(base.centerOfMassOffset.isApprox(expectedBaseCenterOfMassOffset))
+      << "base_link center-of-mass offset mismatch. Expected "
+      << expectedBaseCenterOfMassOffset.transpose() << ", got "
+      << base.centerOfMassOffset.transpose();
+  constexpr float kInertiaScaleFromMetersSquaredToCentimetersSquared = 10000.0f;
+  Eigen::Matrix3f expectedBaseInertia;
+  expectedBaseInertia << 0.10f, 0.01f, 0.02f, 0.01f, 0.20f, 0.03f, 0.02f, 0.03f, 0.30f;
+  const Eigen::Matrix3f expectedBaseInertiaMomentum =
+      expectedBaseInertia * kInertiaScaleFromMetersSquaredToCentimetersSquared;
+  EXPECT_TRUE(base.inertia.isApprox(expectedBaseInertiaMomentum))
+      << "base_link inertia mismatch. Expected:\n"
+      << expectedBaseInertiaMomentum << "\nGot:\n"
+      << base.inertia;
+  const Eigen::Quaternionf expectedBaseRotation(
+      Eigen::AngleAxisf(kBaseInertiaRotationZ, Eigen::Vector3f::UnitZ()));
+  const float baseRotationAngularDistance =
+      base.inertiaRotation.angularDistance(expectedBaseRotation);
+  EXPECT_NEAR(baseRotationAngularDistance, 0.0f, 1e-5f)
+      << "base_link inertia rotation mismatch. Expected coeffs "
+      << expectedBaseRotation.coeffs().transpose() << ", got "
+      << base.inertiaRotation.coeffs().transpose() << ", angular distance "
+      << baseRotationAngularDistance;
+
+  const auto& child = character.physicalProperties.at(1);
+  EXPECT_EQ(child.jointName, "child_link");
+  EXPECT_EQ(child.jointIndex, 1);
+  expectPhysicalPropertiesJointMatches(character, child);
+  EXPECT_FLOAT_EQ(child.mass, 1.25f);
+  const Eigen::Vector3f expectedChildCenterOfMassOffset(-10.0f, 0.0f, 25.0f);
+  EXPECT_TRUE(child.centerOfMassOffset.isApprox(expectedChildCenterOfMassOffset))
+      << "child_link center-of-mass offset mismatch. Expected "
+      << expectedChildCenterOfMassOffset.transpose() << ", got "
+      << child.centerOfMassOffset.transpose();
+  Eigen::Matrix3f expectedChildInertia;
+  expectedChildInertia << 0.04f, 0.0f, 0.0f, 0.0f, 0.05f, 0.0f, 0.0f, 0.0f, 0.06f;
+  const Eigen::Matrix3f expectedChildInertiaMomentum =
+      expectedChildInertia * kInertiaScaleFromMetersSquaredToCentimetersSquared;
+  EXPECT_TRUE(child.inertia.isApprox(expectedChildInertiaMomentum))
+      << "child_link inertia mismatch. Expected:\n"
+      << expectedChildInertiaMomentum << "\nGot:\n"
+      << child.inertia;
+}
+
+TEST(IoUrdfTest, LoadUrdfSkipsLinksWithoutInertialPhysicalProperties) {
+  const std::string urdfContent = urdfWithFixedMixedInertialLinks();
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  ASSERT_EQ(character.skeleton.joints.size(), 3);
+  ASSERT_EQ(character.physicalProperties.size(), 2);
+
+  const auto& base = character.physicalProperties.at(0);
+  EXPECT_EQ(base.jointName, "base_link");
+  EXPECT_EQ(base.jointIndex, 0);
+  expectPhysicalPropertiesJointMatches(character, base);
+
+  const auto& tip = character.physicalProperties.at(1);
+  EXPECT_EQ(tip.jointName, "tip_link");
+  EXPECT_EQ(tip.jointIndex, 2);
+  expectPhysicalPropertiesJointMatches(character, tip);
+  const Eigen::Vector3f expectedTipCenterOfMassOffset(0.0f, 0.0f, 1.0f);
+  EXPECT_TRUE(tip.centerOfMassOffset.isApprox(expectedTipCenterOfMassOffset))
+      << "tip_link center-of-mass offset mismatch. Expected "
+      << expectedTipCenterOfMassOffset.transpose() << ", got "
+      << tip.centerOfMassOffset.transpose();
+}
+
+TEST(IoUrdfTest, GltfRoundTripPreservesPhysicalProperties) {
+  const std::string urdfContent = urdfWithRevoluteMixedInertialLinks();
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const Character urdfCharacter = loadUrdfCharacter(bytes);
+  ASSERT_FALSE(urdfCharacter.parameterTransform.name.empty());
+
+  const TemporaryFile gltfFile = temporaryFile("urdf_gltf_physical_properties", "gltf");
+  const MatrixXf motion = MatrixXf::Zero(urdfCharacter.parameterTransform.name.size(), 1);
+  saveGltfCharacter(
+      gltfFile.path(),
+      urdfCharacter,
+      30.0f,
+      std::make_tuple(urdfCharacter.parameterTransform.name, motion));
+  ASSERT_TRUE(filesystem::exists(gltfFile.path())) << "No file at " << gltfFile.path();
+
+  const Character gltfCharacter = loadGltfCharacter(gltfFile.path());
+  compareChars(urdfCharacter, gltfCharacter, false);
+
+  ASSERT_EQ(gltfCharacter.physicalProperties.size(), 2);
+  const auto& base = gltfCharacter.physicalProperties.at(0);
+  EXPECT_EQ(base.jointName, "base_link");
+  EXPECT_EQ(base.jointIndex, 0);
+  expectPhysicalPropertiesJointMatches(gltfCharacter, base);
+
+  const auto& tip = gltfCharacter.physicalProperties.at(1);
+  EXPECT_EQ(tip.jointName, "tip_link");
+  EXPECT_EQ(tip.jointIndex, 2);
+  expectPhysicalPropertiesJointMatches(gltfCharacter, tip);
+}
+
+TEST(IoUrdfTest, LoadUrdfWithCollisionCapsules) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="collision_robot">
+      <link name="base_link">
+        <collision name="base_capsule">
+          <origin xyz="0.01 0.02 0.03" rpy="0 1.57079632679 0"/>
+          <geometry>
+            <cylinder radius="0.04" length="0.2"/>
+          </geometry>
+        </collision>
+      </link>
+      <link name="child_link">
+        <collision name="child_capsule">
+          <origin xyz="0 0 0.05" rpy="0 0 0"/>
+          <geometry>
+            <cylinder radius="0.01" length="0.1"/>
+          </geometry>
+        </collision>
+      </link>
+      <joint name="fixed_joint" type="fixed">
+        <parent link="base_link"/>
+        <child link="child_link"/>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  ASSERT_NE(character.collision, nullptr);
+  ASSERT_EQ(character.collision->size(), 2);
+
+  const auto& baseCapsule = character.collision->at(0);
+  EXPECT_EQ(baseCapsule.parent, 0);
+  EXPECT_FLOAT_EQ(baseCapsule.length, 20.0f);
+  EXPECT_TRUE(baseCapsule.radius.isApprox(Eigen::Vector2f::Constant(4.0f)));
+  expectVectorNear(baseCapsule.transformation.translation, Eigen::Vector3f(-9.0f, 2.0f, 3.0f));
+  expectVectorNear(
+      baseCapsule.transformation.translation +
+          baseCapsule.transformation.getAxisX() * baseCapsule.length,
+      Eigen::Vector3f(11.0f, 2.0f, 3.0f));
+
+  const auto& childCapsule = character.collision->at(1);
+  EXPECT_EQ(childCapsule.parent, 1);
+  EXPECT_FLOAT_EQ(childCapsule.length, 10.0f);
+  EXPECT_TRUE(childCapsule.radius.isApprox(Eigen::Vector2f::Constant(1.0f)));
+  expectVectorNear(childCapsule.transformation.translation, Eigen::Vector3f::Zero());
+  expectVectorNear(
+      childCapsule.transformation.translation +
+          childCapsule.transformation.getAxisX() * childCapsule.length,
+      Eigen::Vector3f(0.0f, 0.0f, 10.0f));
+}
+
+TEST(IoUrdfTest, LoadUrdfImportsPrimitiveCollisionAndSkipsMesh) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="primitive_collision_robot">
+      <link name="base_link">
+        <collision name="box_collision">
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <box size="0.1 0.1 0.1"/>
+          </geometry>
+        </collision>
+        <collision name="sphere_collision">
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <sphere radius="0.05"/>
+          </geometry>
+        </collision>
+        <collision name="unsupported_mesh">
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <mesh filename="missing.stl"/>
+          </geometry>
+        </collision>
+        <collision name="cylinder_collision">
+          <origin xyz="0 0 0" rpy="0 0 0"/>
+          <geometry>
+            <cylinder radius="0.02" length="0.1"/>
+          </geometry>
+        </collision>
+      </link>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  // Box, sphere, and cylinder collisions are imported in declaration order; only the mesh
+  // collision is skipped with a warning.
+  ASSERT_NE(character.collision, nullptr);
+  ASSERT_EQ(character.collision->size(), 3);
+  EXPECT_TRUE(character.collision->at(0).isBox());
+  EXPECT_TRUE(character.collision->at(1).isEllipsoid());
+  EXPECT_TRUE(character.collision->at(2).isTaperedCapsule());
+}
+
+TEST(IoUrdfTest, LoadUrdfWithCollisionSphereAndBox) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="sphere_box_collision_robot">
+      <link name="base_link">
+        <collision name="base_sphere">
+          <origin xyz="0.01 0.02 0.03" rpy="0 0 0"/>
+          <geometry>
+            <sphere radius="0.05"/>
+          </geometry>
+        </collision>
+      </link>
+      <link name="child_link">
+        <collision name="child_box">
+          <origin xyz="0.04 0.05 0.06" rpy="0 0 1.57079632679"/>
+          <geometry>
+            <box size="0.1 0.2 0.3"/>
+          </geometry>
+        </collision>
+      </link>
+      <joint name="fixed_joint" type="fixed">
+        <parent link="base_link"/>
+        <child link="child_link"/>
+        <origin xyz="0 0 0" rpy="0 0 0"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  ASSERT_NE(character.collision, nullptr);
+  ASSERT_EQ(character.collision->size(), 2);
+
+  // A URDF sphere is imported as an ellipsoid with equal radii (meters -> centimeters), centered
+  // at the collision origin.
+  const auto& sphere = character.collision->at(0);
+  ASSERT_TRUE(sphere.isEllipsoid());
+  EXPECT_EQ(sphere.parent, 0);
+  const CollisionEllipsoid ellipsoid = sphere.toEllipsoid();
+  expectVectorNear(ellipsoid.radii, Eigen::Vector3f::Constant(5.0f));
+  expectVectorNear(ellipsoid.transformation.translation, Eigen::Vector3f(1.0f, 2.0f, 3.0f));
+  expectQuaternionNear(ellipsoid.transformation.rotation, Eigen::Quaternionf::Identity());
+
+  // A URDF box is imported with half extents (full extents / 2, meters -> centimeters) and keeps
+  // the collision origin's rotation.
+  const auto& box = character.collision->at(1);
+  ASSERT_TRUE(box.isBox());
+  EXPECT_EQ(box.parent, 1);
+  const CollisionBox collisionBox = box.toBox();
+  expectVectorNear(collisionBox.halfExtents, Eigen::Vector3f(5.0f, 10.0f, 15.0f));
+  expectVectorNear(collisionBox.transformation.translation, Eigen::Vector3f(4.0f, 5.0f, 6.0f));
+  const Eigen::Quaternionf expectedBoxRotation(
+      Eigen::AngleAxisf(pi<float>() / 2.0f, Eigen::Vector3f::UnitZ()));
+  expectQuaternionNear(collisionBox.transformation.rotation, expectedBoxRotation);
 }
 
 TEST(IoUrdfTest, LoadUrdfWithSphereVisual) {
@@ -686,6 +1126,172 @@ TEST(IoUrdfTest, NegativeAxisMimicUsesSignedUrdfModelParameter) {
   EXPECT_FLOAT_EQ(character.parameterTransform.transform.coeff(kJoint1RyIndex, 0), -1.0f);
   EXPECT_FLOAT_EQ(character.parameterTransform.transform.coeff(kJoint2RyIndex, 0), -2.0f);
   EXPECT_FLOAT_EQ(character.parameterTransform.offsets[kJoint2RyIndex], -0.1f);
+}
+
+TEST(IoUrdfTest, ArbitraryRevoluteAxisUsesInternalAxisFrame) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="arbitrary_revolute_robot">
+      <link name="base_link"/>
+      <link name="child_link">
+        <visual>
+          <geometry>
+            <box size="0.1 0.1 0.1"/>
+          </geometry>
+        </visual>
+      </link>
+      <joint name="joint1" type="revolute">
+        <parent link="base_link"/>
+        <child link="child_link"/>
+        <origin xyz="0.01 0.02 0.03" rpy="0 0 0.25"/>
+        <axis xyz="1 0 1"/>
+        <limit lower="-1.0" upper="1.0" effort="100" velocity="1"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  const auto& skeleton = character.skeleton;
+  ASSERT_EQ(skeleton.joints.size(), 3);
+  const auto axisJointId = skeleton.getJointIdByName("joint1_urdf_axis");
+  const auto childJointId = skeleton.getJointIdByName("child_link");
+  ASSERT_NE(axisJointId, kInvalidIndex);
+  ASSERT_NE(childJointId, kInvalidIndex);
+  EXPECT_EQ(skeleton.joints.at(axisJointId).parent, 0);
+  EXPECT_EQ(skeleton.joints.at(childJointId).parent, axisJointId);
+
+  const auto& pt = character.parameterTransform;
+  ASSERT_EQ(pt.name.size(), 1);
+  EXPECT_EQ(pt.name.at(0), "joint1");
+  EXPECT_FLOAT_EQ(pt.transform.coeff(axisJointId * kParametersPerJoint + RX, 0), 1.0f);
+  EXPECT_TRUE(pt.activeJointParams[axisJointId * kParametersPerJoint + RX]);
+  EXPECT_FALSE(pt.activeJointParams[childJointId * kParametersPerJoint + RX]);
+
+  ASSERT_NE(character.skinWeights, nullptr);
+  ASSERT_GT(character.skinWeights->index.rows(), 0);
+  EXPECT_EQ(character.skinWeights->index(0, 0), static_cast<uint32_t>(childJointId));
+
+  constexpr float kJointAngle = 0.4f;
+  const ModelParameters modelParams(Eigen::VectorXf::Constant(1, kJointAngle));
+  const SkeletonStateT<float> state(pt.apply(modelParams), skeleton, false);
+  const Transform relative =
+      state.jointState.at(0).transform.inverse() * state.jointState.at(childJointId).transform;
+
+  expectVectorNear(relative.translation, Eigen::Vector3f(1.0f, 2.0f, 3.0f));
+  const Eigen::Quaternionf originRotation(Eigen::AngleAxisf(0.25f, Eigen::Vector3f::UnitZ()));
+  const Eigen::Vector3f jointAxis = Eigen::Vector3f(1.0f, 0.0f, 1.0f).normalized();
+  const Eigen::Quaternionf expectedRotation =
+      originRotation * Eigen::Quaternionf(Eigen::AngleAxisf(kJointAngle, jointAxis));
+  expectQuaternionNear(relative.rotation, expectedRotation);
+}
+
+TEST(IoUrdfTest, ArbitraryRevoluteMimicUsesInternalAxisFrame) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="arbitrary_revolute_mimic_robot">
+      <link name="base_link"/>
+      <link name="link1"/>
+      <link name="link2"/>
+      <joint name="joint1" type="revolute">
+        <parent link="base_link"/>
+        <child link="link1"/>
+        <origin xyz="0.01 0 0" rpy="0 0 0"/>
+        <axis xyz="1 0 1"/>
+        <limit lower="-1.0" upper="1.0" effort="100" velocity="1"/>
+      </joint>
+      <joint name="joint2" type="revolute">
+        <parent link="base_link"/>
+        <child link="link2"/>
+        <origin xyz="0 0.02 0" rpy="0 0 0"/>
+        <axis xyz="0 1 1"/>
+        <limit lower="-2.0" upper="2.0" effort="100" velocity="1"/>
+        <mimic joint="joint1" multiplier="2" offset="0.1"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  const auto& skeleton = character.skeleton;
+  const auto joint1AxisId = skeleton.getJointIdByName("joint1_urdf_axis");
+  const auto joint2AxisId = skeleton.getJointIdByName("joint2_urdf_axis");
+  const auto link2Id = skeleton.getJointIdByName("link2");
+  ASSERT_NE(joint1AxisId, kInvalidIndex);
+  ASSERT_NE(joint2AxisId, kInvalidIndex);
+  ASSERT_NE(link2Id, kInvalidIndex);
+
+  const auto& pt = character.parameterTransform;
+  ASSERT_EQ(pt.name.size(), 1);
+  EXPECT_EQ(pt.name.at(0), "joint1");
+  EXPECT_FLOAT_EQ(pt.transform.coeff(joint1AxisId * kParametersPerJoint + RX, 0), 1.0f);
+  EXPECT_FLOAT_EQ(pt.transform.coeff(joint2AxisId * kParametersPerJoint + RX, 0), 2.0f);
+  EXPECT_FLOAT_EQ(pt.offsets[joint2AxisId * kParametersPerJoint + RX], 0.1f);
+  ASSERT_EQ(character.parameterLimits.size(), 1);
+
+  constexpr float kJointAngle = 0.25f;
+  const ModelParameters modelParams(Eigen::VectorXf::Constant(1, kJointAngle));
+  const SkeletonStateT<float> state(pt.apply(modelParams), skeleton, false);
+  const Transform relative =
+      state.jointState.at(0).transform.inverse() * state.jointState.at(link2Id).transform;
+
+  expectVectorNear(relative.translation, Eigen::Vector3f(0.0f, 2.0f, 0.0f));
+  const Eigen::Vector3f jointAxis = Eigen::Vector3f(0.0f, 1.0f, 1.0f).normalized();
+  const Eigen::Quaternionf expectedRotation(
+      Eigen::AngleAxisf(2.0f * kJointAngle + 0.1f, jointAxis));
+  expectQuaternionNear(relative.rotation, expectedRotation);
+}
+
+TEST(IoUrdfTest, ArbitraryPrismaticAxisUsesParentFrameTranslation) {
+  const std::string urdfContent = R"(
+    <?xml version="1.0"?>
+    <robot name="arbitrary_prismatic_robot">
+      <link name="base_link"/>
+      <link name="child_link"/>
+      <joint name="joint1" type="prismatic">
+        <parent link="base_link"/>
+        <child link="child_link"/>
+        <origin xyz="0.01 0.02 0.03" rpy="0 0 1.57079632679"/>
+        <axis xyz="1 1 0"/>
+        <limit lower="-0.2" upper="0.3" effort="100" velocity="1"/>
+      </joint>
+    </robot>
+  )";
+
+  const auto bytes = std::as_bytes(std::span(urdfContent));
+  const auto character = loadUrdfCharacter(bytes);
+
+  const auto& skeleton = character.skeleton;
+  ASSERT_EQ(skeleton.joints.size(), 2);
+  const auto childJointId = skeleton.getJointIdByName("child_link");
+  ASSERT_NE(childJointId, kInvalidIndex);
+
+  const Eigen::Quaternionf originRotation(
+      Eigen::AngleAxisf(pi<float>() / 2.0f, Eigen::Vector3f::UnitZ()));
+  const Eigen::Vector3f jointAxis = Eigen::Vector3f(1.0f, 1.0f, 0.0f).normalized();
+  const Eigen::Vector3f expectedDirection = originRotation * jointAxis;
+  const auto& pt = character.parameterTransform;
+  EXPECT_NEAR(
+      pt.transform.coeff(childJointId * kParametersPerJoint + TX, 0), expectedDirection.x(), 1e-5f);
+  EXPECT_NEAR(
+      pt.transform.coeff(childJointId * kParametersPerJoint + TY, 0), expectedDirection.y(), 1e-5f);
+  EXPECT_NEAR(
+      pt.transform.coeff(childJointId * kParametersPerJoint + TZ, 0), expectedDirection.z(), 1e-5f);
+  ASSERT_EQ(character.parameterLimits.size(), 1);
+  EXPECT_FLOAT_EQ(character.parameterLimits[0].data.minMax.limits[0], -20.0f);
+  EXPECT_FLOAT_EQ(character.parameterLimits[0].data.minMax.limits[1], 30.0f);
+
+  constexpr float kJointTranslation = 4.0f;
+  const ModelParameters modelParams(Eigen::VectorXf::Constant(1, kJointTranslation));
+  const SkeletonStateT<float> state(pt.apply(modelParams), skeleton, false);
+  const Transform relative =
+      state.jointState.at(0).transform.inverse() * state.jointState.at(childJointId).transform;
+  expectVectorNear(
+      relative.translation,
+      Eigen::Vector3f(1.0f, 2.0f, 3.0f) + expectedDirection * kJointTranslation);
+  expectQuaternionNear(relative.rotation, originRotation);
 }
 
 TEST(IoUrdfTest, MaterialColors) {

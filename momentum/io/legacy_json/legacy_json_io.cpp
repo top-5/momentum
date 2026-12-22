@@ -16,6 +16,7 @@
 #include <momentum/character/skin_weights.h>
 #include <momentum/character/types.h>
 #include <momentum/common/exception.h>
+#include <momentum/common/log.h>
 #include <momentum/io/common/stream_utils.h>
 #include <momentum/math/mesh.h>
 #include <momentum/math/transform.h>
@@ -386,33 +387,90 @@ nlohmann::json momentumSkinnedModelToLegacy(const Mesh& mesh, const SkinWeights&
   return legacySkinnedModel;
 }
 
+void readLegacyCollisionCommonFields(
+    const nlohmann::json& primitiveJson,
+    CollisionPrimitive& primitive) {
+  if (primitiveJson.contains("transformation")) {
+    primitive.transformation = jsonToTransform<float>(primitiveJson["transformation"]);
+  }
+
+  if (primitiveJson.contains("parent")) {
+    primitive.parent = primitiveJson["parent"].get<size_t>();
+  }
+}
+
+CollisionPrimitive legacyEllipsoidToMomentum(const nlohmann::json& primitiveJson) {
+  CollisionPrimitive ellipsoid;
+  ellipsoid.type = CollisionPrimitiveType::Ellipsoid;
+  readLegacyCollisionCommonFields(primitiveJson, ellipsoid);
+
+  const auto radii = findFieldNames(primitiveJson, {"radii", "ellipsoidRadii"});
+  if (radii != primitiveJson.end()) {
+    ellipsoid.ellipsoidRadii = jsonArrayToEigenVector3<float>(*radii);
+  }
+
+  return ellipsoid;
+}
+
+CollisionPrimitive legacyBoxToMomentum(const nlohmann::json& primitiveJson) {
+  CollisionPrimitive box;
+  box.type = CollisionPrimitiveType::Box;
+  readLegacyCollisionCommonFields(primitiveJson, box);
+
+  const auto halfExtents =
+      findFieldNames(primitiveJson, {"halfExtents", "half_extents", "boxHalfExtents"});
+  if (halfExtents != primitiveJson.end()) {
+    box.boxHalfExtents = jsonArrayToEigenVector3<float>(*halfExtents);
+  }
+
+  return box;
+}
+
+CollisionPrimitive legacyCapsuleToMomentum(const nlohmann::json& primitiveJson) {
+  CollisionPrimitive capsule;
+  readLegacyCollisionCommonFields(primitiveJson, capsule);
+
+  if (primitiveJson.contains("radius")) {
+    capsule.radius = jsonArrayToEigenVector2<float>(primitiveJson["radius"]);
+  }
+
+  if (primitiveJson.contains("length")) {
+    capsule.length = primitiveJson["length"].get<float>();
+  }
+
+  return capsule;
+}
+
+CollisionPrimitive legacyCollisionPrimitiveToMomentum(const nlohmann::json& primitiveJson) {
+  const std::string type = primitiveJson.value("type", "tapered_capsule");
+
+  if (type == "ellipsoid" || type == "collision_ellipsoid") {
+    return legacyEllipsoidToMomentum(primitiveJson);
+  }
+
+  if (type == "box" || type == "collision_box") {
+    return legacyBoxToMomentum(primitiveJson);
+  }
+
+  if (type != "tapered_capsule") {
+    MT_LOGW(
+        "Unknown collision primitive type '{}' in legacy JSON; falling back to tapered capsule.",
+        type);
+  }
+
+  return legacyCapsuleToMomentum(primitiveJson);
+}
+
 CollisionGeometry legacyCollisionToMomentum(const nlohmann::json& legacyCollision) {
   CollisionGeometry collision;
 
-  if (legacyCollision.is_array()) {
-    collision.reserve(legacyCollision.size());
+  if (!legacyCollision.is_array()) {
+    return collision;
+  }
 
-    for (const auto& capsuleJson : legacyCollision) {
-      TaperedCapsule capsule;
-
-      if (capsuleJson.contains("transformation")) {
-        capsule.transformation = jsonToTransform<float>(capsuleJson["transformation"]);
-      }
-
-      if (capsuleJson.contains("radius")) {
-        capsule.radius = jsonArrayToEigenVector2<float>(capsuleJson["radius"]);
-      }
-
-      if (capsuleJson.contains("parent")) {
-        capsule.parent = capsuleJson["parent"].get<size_t>();
-      }
-
-      if (capsuleJson.contains("length")) {
-        capsule.length = capsuleJson["length"].get<float>();
-      }
-
-      collision.push_back(capsule);
-    }
+  collision.reserve(legacyCollision.size());
+  for (const auto& primitiveJson : legacyCollision) {
+    collision.push_back(legacyCollisionPrimitiveToMomentum(primitiveJson));
   }
 
   return collision;
@@ -421,15 +479,29 @@ CollisionGeometry legacyCollisionToMomentum(const nlohmann::json& legacyCollisio
 nlohmann::json momentumCollisionToLegacy(const CollisionGeometry& collision) {
   nlohmann::json legacyCollision = nlohmann::json::array();
 
-  for (const auto& capsule : collision) {
-    nlohmann::json capsuleJson;
+  for (const auto& primitive : collision) {
+    nlohmann::json primitiveJson;
 
-    capsuleJson["transformation"] = transformToJson(capsule.transformation);
-    capsuleJson["radius"] = eigenToJsonArray(capsule.radius);
-    capsuleJson["parent"] = capsule.parent;
-    capsuleJson["length"] = capsule.length;
+    primitiveJson["transformation"] = transformToJson(primitive.transformation);
+    primitiveJson["parent"] = primitive.parent;
 
-    legacyCollision.push_back(capsuleJson);
+    if (primitive.type == CollisionPrimitiveType::TaperedCapsule) {
+      primitiveJson["type"] = "tapered_capsule";
+      primitiveJson["radius"] = eigenToJsonArray(primitive.radius);
+      primitiveJson["length"] = primitive.length;
+    } else if (primitive.type == CollisionPrimitiveType::Ellipsoid) {
+      primitiveJson["type"] = "ellipsoid";
+      primitiveJson["radii"] = eigenToJsonArray(primitive.ellipsoidRadii);
+    } else if (primitive.type == CollisionPrimitiveType::Box) {
+      primitiveJson["type"] = "box";
+      primitiveJson["halfExtents"] = eigenToJsonArray(primitive.boxHalfExtents);
+    } else {
+      MT_THROW(
+          "Unsupported collision primitive type {} while writing legacy JSON collision geometry",
+          static_cast<int>(primitive.type));
+    }
+
+    legacyCollision.push_back(primitiveJson);
   }
 
   return legacyCollision;

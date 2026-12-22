@@ -17,13 +17,16 @@
 #include "momentum/character/skin_weights.h"
 #include "momentum/math/mesh.h"
 #include "momentum/test/character/character_helpers.h"
+#include "momentum/test/character/character_helpers_gtest.h"
 #include "momentum/test/io/io_helpers.h"
 
 #include <pxr/base/gf/half.h>
 #include <pxr/base/gf/quatf.h>
 #include <pxr/base/gf/vec3f.h>
 #include <pxr/base/gf/vec3h.h>
+#include <pxr/base/tf/token.h>
 #include <pxr/base/vt/array.h>
+#include <pxr/usd/sdf/path.h>
 #include <pxr/usd/usd/primRange.h>
 #include <pxr/usd/usd/stage.h>
 #include <pxr/usd/usdGeom/mesh.h>
@@ -33,11 +36,14 @@
 #include <pxr/usd/usdSkel/skeleton.h>
 
 #include <gtest/gtest.h>
+#include <Eigen/Geometry>
 
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 PXR_NAMESPACE_USING_DIRECTIVE
@@ -52,6 +58,25 @@ std::optional<filesystem::path> getTestResourcePath(const std::string& filename)
     return std::nullopt;
   }
   return filesystem::path(envVar.value()) / "usd" / filename;
+}
+
+std::unordered_set<std::string> loadPhysicalPropertiesJointNames(const UsdStageRefPtr& stage) {
+  std::unordered_set<std::string> result;
+  for (const auto& prim : stage->Traverse()) {
+    auto jointAttr = prim.GetAttribute(TfToken("momentum:joint"));
+    auto physicalAttr = prim.GetAttribute(TfToken("momentum:physicalProperties"));
+    if (!jointAttr || !physicalAttr) {
+      continue;
+    }
+
+    std::string jointName;
+    std::string physicalProperties;
+    if (jointAttr.Get(&jointName) && physicalAttr.Get(&physicalProperties) &&
+        !physicalProperties.empty()) {
+      result.insert(jointName);
+    }
+  }
+  return result;
 }
 
 } // namespace
@@ -439,6 +464,41 @@ TEST_F(UsdIoTest, SaveAndLoadRoundTrip_MomentumMetadata) {
   }
 }
 
+TEST_F(UsdIoTest, SaveAndLoadRoundTrip_PhysicalProperties) {
+  testCharacter = withTestPhysicalProperties(testCharacter);
+
+  auto tempFile = temporaryFile("momentum_usd_physical_properties", ".usda");
+  saveUsd(tempFile.path(), testCharacter);
+
+  const auto stage = UsdStage::Open(tempFile.path().string());
+  ASSERT_TRUE(stage);
+  const auto skelRootPrim = stage->GetPrimAtPath(SdfPath("/SkelRoot"));
+  ASSERT_TRUE(skelRootPrim.IsValid());
+  EXPECT_FALSE(skelRootPrim.GetAttribute(TfToken("momentum:physicalProperties")));
+
+  const std::unordered_set<std::string> physicalPropertiesJointNames =
+      loadPhysicalPropertiesJointNames(stage);
+  EXPECT_EQ(physicalPropertiesJointNames.size(), testCharacter.physicalProperties.size());
+  for (const auto& jointProperties : testCharacter.physicalProperties) {
+    EXPECT_TRUE(
+        physicalPropertiesJointNames.find(jointProperties.jointName) !=
+        physicalPropertiesJointNames.end());
+  }
+
+  const auto loadedCharacter = loadUsdCharacter(tempFile.path());
+
+  comparePhysicalProperties(testCharacter.physicalProperties, loadedCharacter.physicalProperties);
+}
+
+TEST_F(UsdIoTest, SaveRejectsDuplicatePhysicalProperties) {
+  testCharacter = withTestPhysicalProperties(testCharacter);
+  // A second entry that resolves to the same joint must be rejected rather than silently dropped.
+  testCharacter.physicalProperties.push_back(testCharacter.physicalProperties.at(0));
+
+  auto tempFile = temporaryFile("momentum_usd_duplicate_physical_properties", ".usda");
+  EXPECT_THROW(saveUsd(tempFile.path(), testCharacter), std::runtime_error);
+}
+
 TEST_F(UsdIoTest, SaveAndLoadRoundTrip_SkeletonStates) {
   const auto& skeleton = testCharacter.skeleton;
   const auto numJoints = skeleton.joints.size();
@@ -488,6 +548,18 @@ TEST_F(UsdIoTest, SaveAndLoadRoundTrip_CollisionGeometry) {
   ASSERT_TRUE(testCharacter.collision);
   ASSERT_GT(testCharacter.collision->size(), 0);
 
+  CollisionEllipsoid ellipsoid;
+  ellipsoid.parent = 1;
+  ellipsoid.transformation.translation = Eigen::Vector3f(0.2f, 0.3f, 0.4f);
+  ellipsoid.radii = Eigen::Vector3f(0.3f, 0.2f, 0.1f);
+  testCharacter.collision->push_back(ellipsoid);
+
+  CollisionBox box;
+  box.parent = 2;
+  box.transformation.translation = Eigen::Vector3f(0.4f, 0.3f, 0.2f);
+  box.halfExtents = Eigen::Vector3f(0.5f, 0.4f, 0.3f);
+  testCharacter.collision->push_back(box);
+
   auto tempFile = temporaryFile("momentum_usd_collision", ".usda");
   saveUsd(tempFile.path(), testCharacter);
 
@@ -500,15 +572,35 @@ TEST_F(UsdIoTest, SaveAndLoadRoundTrip_CollisionGeometry) {
     const auto& orig = (*testCharacter.collision)[i];
     const auto& loaded = (*loadedCharacter.collision)[i];
 
-    EXPECT_EQ(loaded.parent, orig.parent) << "Capsule parent mismatch at index " << i;
-    EXPECT_NEAR(loaded.length, orig.length, 1e-5f) << "Capsule length mismatch at index " << i;
-    EXPECT_TRUE(loaded.radius.isApprox(orig.radius, 1e-5f))
-        << "Capsule radius mismatch at index " << i;
+    EXPECT_EQ(loaded.type, orig.type) << "Collision type mismatch at index " << i;
+    EXPECT_EQ(loaded.parent, orig.parent) << "Collision parent mismatch at index " << i;
+    bool checkedTypeSpecificFields = false;
+    switch (loaded.type) {
+      case CollisionPrimitiveType::TaperedCapsule:
+        EXPECT_NEAR(loaded.length, orig.length, 1e-5f)
+            << "Collision length mismatch at index " << i;
+        EXPECT_TRUE(loaded.radius.isApprox(orig.radius, 1e-5f))
+            << "Collision radius mismatch at index " << i;
+        checkedTypeSpecificFields = true;
+        break;
+      case CollisionPrimitiveType::Ellipsoid:
+        EXPECT_TRUE(loaded.ellipsoidRadii.isApprox(orig.ellipsoidRadii, 1e-5f))
+            << "Collision ellipsoid radii mismatch at index " << i;
+        checkedTypeSpecificFields = true;
+        break;
+      case CollisionPrimitiveType::Box:
+        EXPECT_TRUE(loaded.boxHalfExtents.isApprox(orig.boxHalfExtents, 1e-5f))
+            << "Collision box half extents mismatch at index " << i;
+        checkedTypeSpecificFields = true;
+        break;
+    }
+    EXPECT_TRUE(checkedTypeSpecificFields) << "Unhandled CollisionPrimitiveType "
+                                           << static_cast<int>(loaded.type) << " at index " << i;
     EXPECT_TRUE(loaded.transformation.translation.isApprox(orig.transformation.translation, 1e-4f))
-        << "Capsule translation mismatch at index " << i;
+        << "Collision translation mismatch at index " << i;
     EXPECT_TRUE(loaded.transformation.rotation.toRotationMatrix().isApprox(
         orig.transformation.rotation.toRotationMatrix(), 1e-4f))
-        << "Capsule rotation mismatch at index " << i;
+        << "Collision rotation mismatch at index " << i;
   }
 }
 

@@ -24,15 +24,6 @@ using ConstraintData_const_p = ::std::shared_ptr<const ConstraintData>;
 using ConstraintData_const_u = ::std::unique_ptr<const ConstraintData>;
 using ConstraintData_const_w = ::std::weak_ptr<const ConstraintData>;
 
-struct GaussNewtonSolverQROptions;
-
-using GaussNewtonSolverQROptions_p = ::std::shared_ptr<GaussNewtonSolverQROptions>;
-using GaussNewtonSolverQROptions_u = ::std::unique_ptr<GaussNewtonSolverQROptions>;
-using GaussNewtonSolverQROptions_w = ::std::weak_ptr<GaussNewtonSolverQROptions>;
-using GaussNewtonSolverQROptions_const_p = ::std::shared_ptr<const GaussNewtonSolverQROptions>;
-using GaussNewtonSolverQROptions_const_u = ::std::unique_ptr<const GaussNewtonSolverQROptions>;
-using GaussNewtonSolverQROptions_const_w = ::std::weak_ptr<const GaussNewtonSolverQROptions>;
-
 struct SimdNormalConstraints;
 
 using SimdNormalConstraints_p = ::std::shared_ptr<SimdNormalConstraints>;
@@ -184,6 +175,44 @@ using OrientationDatad_const_u = ::std::unique_ptr<const OrientationDatad>;
 using OrientationDatad_const_w = ::std::weak_ptr<const OrientationDatad>;
 
 template <typename T>
+struct PlaneCollisionContactPointT;
+using PlaneCollisionContactPoint = PlaneCollisionContactPointT<float>;
+using PlaneCollisionContactPointd = PlaneCollisionContactPointT<double>;
+
+using PlaneCollisionContactPoint_p = ::std::shared_ptr<PlaneCollisionContactPoint>;
+using PlaneCollisionContactPoint_u = ::std::unique_ptr<PlaneCollisionContactPoint>;
+using PlaneCollisionContactPoint_w = ::std::weak_ptr<PlaneCollisionContactPoint>;
+using PlaneCollisionContactPoint_const_p = ::std::shared_ptr<const PlaneCollisionContactPoint>;
+using PlaneCollisionContactPoint_const_u = ::std::unique_ptr<const PlaneCollisionContactPoint>;
+using PlaneCollisionContactPoint_const_w = ::std::weak_ptr<const PlaneCollisionContactPoint>;
+
+using PlaneCollisionContactPointd_p = ::std::shared_ptr<PlaneCollisionContactPointd>;
+using PlaneCollisionContactPointd_u = ::std::unique_ptr<PlaneCollisionContactPointd>;
+using PlaneCollisionContactPointd_w = ::std::weak_ptr<PlaneCollisionContactPointd>;
+using PlaneCollisionContactPointd_const_p = ::std::shared_ptr<const PlaneCollisionContactPointd>;
+using PlaneCollisionContactPointd_const_u = ::std::unique_ptr<const PlaneCollisionContactPointd>;
+using PlaneCollisionContactPointd_const_w = ::std::weak_ptr<const PlaneCollisionContactPointd>;
+
+template <typename T>
+struct PlaneCollisionDebugEntryT;
+using PlaneCollisionDebugEntry = PlaneCollisionDebugEntryT<float>;
+using PlaneCollisionDebugEntryd = PlaneCollisionDebugEntryT<double>;
+
+using PlaneCollisionDebugEntry_p = ::std::shared_ptr<PlaneCollisionDebugEntry>;
+using PlaneCollisionDebugEntry_u = ::std::unique_ptr<PlaneCollisionDebugEntry>;
+using PlaneCollisionDebugEntry_w = ::std::weak_ptr<PlaneCollisionDebugEntry>;
+using PlaneCollisionDebugEntry_const_p = ::std::shared_ptr<const PlaneCollisionDebugEntry>;
+using PlaneCollisionDebugEntry_const_u = ::std::unique_ptr<const PlaneCollisionDebugEntry>;
+using PlaneCollisionDebugEntry_const_w = ::std::weak_ptr<const PlaneCollisionDebugEntry>;
+
+using PlaneCollisionDebugEntryd_p = ::std::shared_ptr<PlaneCollisionDebugEntryd>;
+using PlaneCollisionDebugEntryd_u = ::std::unique_ptr<PlaneCollisionDebugEntryd>;
+using PlaneCollisionDebugEntryd_w = ::std::weak_ptr<PlaneCollisionDebugEntryd>;
+using PlaneCollisionDebugEntryd_const_p = ::std::shared_ptr<const PlaneCollisionDebugEntryd>;
+using PlaneCollisionDebugEntryd_const_u = ::std::unique_ptr<const PlaneCollisionDebugEntryd>;
+using PlaneCollisionDebugEntryd_const_w = ::std::weak_ptr<const PlaneCollisionDebugEntryd>;
+
+template <typename T>
 struct PointTriangleVertexConstraintT;
 using PointTriangleVertexConstraint = PointTriangleVertexConstraintT<float>;
 using PointTriangleVertexConstraintd = PointTriangleVertexConstraintT<double>;
@@ -307,6 +336,44 @@ using SkinnedLocatorTriangleConstraintd_const_u =
     ::std::unique_ptr<const SkinnedLocatorTriangleConstraintd>;
 using SkinnedLocatorTriangleConstraintd_const_w =
     ::std::weak_ptr<const SkinnedLocatorTriangleConstraintd>;
+
+template <typename T>
+struct SupportContactT;
+using SupportContact = SupportContactT<float>;
+using SupportContactd = SupportContactT<double>;
+
+using SupportContact_p = ::std::shared_ptr<SupportContact>;
+using SupportContact_u = ::std::unique_ptr<SupportContact>;
+using SupportContact_w = ::std::weak_ptr<SupportContact>;
+using SupportContact_const_p = ::std::shared_ptr<const SupportContact>;
+using SupportContact_const_u = ::std::unique_ptr<const SupportContact>;
+using SupportContact_const_w = ::std::weak_ptr<const SupportContact>;
+
+using SupportContactd_p = ::std::shared_ptr<SupportContactd>;
+using SupportContactd_u = ::std::unique_ptr<SupportContactd>;
+using SupportContactd_w = ::std::weak_ptr<SupportContactd>;
+using SupportContactd_const_p = ::std::shared_ptr<const SupportContactd>;
+using SupportContactd_const_u = ::std::unique_ptr<const SupportContactd>;
+using SupportContactd_const_w = ::std::weak_ptr<const SupportContactd>;
+
+template <typename T>
+struct SupportContactListT;
+using SupportContactList = SupportContactListT<float>;
+using SupportContactListd = SupportContactListT<double>;
+
+using SupportContactList_p = ::std::shared_ptr<SupportContactList>;
+using SupportContactList_u = ::std::unique_ptr<SupportContactList>;
+using SupportContactList_w = ::std::weak_ptr<SupportContactList>;
+using SupportContactList_const_p = ::std::shared_ptr<const SupportContactList>;
+using SupportContactList_const_u = ::std::unique_ptr<const SupportContactList>;
+using SupportContactList_const_w = ::std::weak_ptr<const SupportContactList>;
+
+using SupportContactListd_p = ::std::shared_ptr<SupportContactListd>;
+using SupportContactListd_u = ::std::unique_ptr<SupportContactListd>;
+using SupportContactListd_w = ::std::weak_ptr<SupportContactListd>;
+using SupportContactListd_const_p = ::std::shared_ptr<const SupportContactListd>;
+using SupportContactListd_const_u = ::std::unique_ptr<const SupportContactListd>;
+using SupportContactListd_const_w = ::std::weak_ptr<const SupportContactListd>;
 
 template <typename T>
 struct VertexSDFConstraintT;
@@ -605,25 +672,6 @@ using FloorErrorFunctiond_const_u = ::std::unique_ptr<const FloorErrorFunctiond>
 using FloorErrorFunctiond_const_w = ::std::weak_ptr<const FloorErrorFunctiond>;
 
 template <typename T>
-class GaussNewtonSolverQRT;
-using GaussNewtonSolverQR = GaussNewtonSolverQRT<float>;
-using GaussNewtonSolverQRd = GaussNewtonSolverQRT<double>;
-
-using GaussNewtonSolverQR_p = ::std::shared_ptr<GaussNewtonSolverQR>;
-using GaussNewtonSolverQR_u = ::std::unique_ptr<GaussNewtonSolverQR>;
-using GaussNewtonSolverQR_w = ::std::weak_ptr<GaussNewtonSolverQR>;
-using GaussNewtonSolverQR_const_p = ::std::shared_ptr<const GaussNewtonSolverQR>;
-using GaussNewtonSolverQR_const_u = ::std::unique_ptr<const GaussNewtonSolverQR>;
-using GaussNewtonSolverQR_const_w = ::std::weak_ptr<const GaussNewtonSolverQR>;
-
-using GaussNewtonSolverQRd_p = ::std::shared_ptr<GaussNewtonSolverQRd>;
-using GaussNewtonSolverQRd_u = ::std::unique_ptr<GaussNewtonSolverQRd>;
-using GaussNewtonSolverQRd_w = ::std::weak_ptr<GaussNewtonSolverQRd>;
-using GaussNewtonSolverQRd_const_p = ::std::shared_ptr<const GaussNewtonSolverQRd>;
-using GaussNewtonSolverQRd_const_u = ::std::unique_ptr<const GaussNewtonSolverQRd>;
-using GaussNewtonSolverQRd_const_w = ::std::weak_ptr<const GaussNewtonSolverQRd>;
-
-template <typename T>
 class HeightErrorFunctionT;
 using HeightErrorFunction = HeightErrorFunctionT<float>;
 using HeightErrorFunctiond = HeightErrorFunctionT<double>;
@@ -827,6 +875,44 @@ using OrientationRotDiffErrorFunctiond_const_w =
     ::std::weak_ptr<const OrientationRotDiffErrorFunctiond>;
 
 template <typename T>
+class PlaneCollisionErrorFunctionT;
+using PlaneCollisionErrorFunction = PlaneCollisionErrorFunctionT<float>;
+using PlaneCollisionErrorFunctiond = PlaneCollisionErrorFunctionT<double>;
+
+using PlaneCollisionErrorFunction_p = ::std::shared_ptr<PlaneCollisionErrorFunction>;
+using PlaneCollisionErrorFunction_u = ::std::unique_ptr<PlaneCollisionErrorFunction>;
+using PlaneCollisionErrorFunction_w = ::std::weak_ptr<PlaneCollisionErrorFunction>;
+using PlaneCollisionErrorFunction_const_p = ::std::shared_ptr<const PlaneCollisionErrorFunction>;
+using PlaneCollisionErrorFunction_const_u = ::std::unique_ptr<const PlaneCollisionErrorFunction>;
+using PlaneCollisionErrorFunction_const_w = ::std::weak_ptr<const PlaneCollisionErrorFunction>;
+
+using PlaneCollisionErrorFunctiond_p = ::std::shared_ptr<PlaneCollisionErrorFunctiond>;
+using PlaneCollisionErrorFunctiond_u = ::std::unique_ptr<PlaneCollisionErrorFunctiond>;
+using PlaneCollisionErrorFunctiond_w = ::std::weak_ptr<PlaneCollisionErrorFunctiond>;
+using PlaneCollisionErrorFunctiond_const_p = ::std::shared_ptr<const PlaneCollisionErrorFunctiond>;
+using PlaneCollisionErrorFunctiond_const_u = ::std::unique_ptr<const PlaneCollisionErrorFunctiond>;
+using PlaneCollisionErrorFunctiond_const_w = ::std::weak_ptr<const PlaneCollisionErrorFunctiond>;
+
+template <typename T>
+class PlaneCollisionQueryT;
+using PlaneCollisionQuery = PlaneCollisionQueryT<float>;
+using PlaneCollisionQueryd = PlaneCollisionQueryT<double>;
+
+using PlaneCollisionQuery_p = ::std::shared_ptr<PlaneCollisionQuery>;
+using PlaneCollisionQuery_u = ::std::unique_ptr<PlaneCollisionQuery>;
+using PlaneCollisionQuery_w = ::std::weak_ptr<PlaneCollisionQuery>;
+using PlaneCollisionQuery_const_p = ::std::shared_ptr<const PlaneCollisionQuery>;
+using PlaneCollisionQuery_const_u = ::std::unique_ptr<const PlaneCollisionQuery>;
+using PlaneCollisionQuery_const_w = ::std::weak_ptr<const PlaneCollisionQuery>;
+
+using PlaneCollisionQueryd_p = ::std::shared_ptr<PlaneCollisionQueryd>;
+using PlaneCollisionQueryd_u = ::std::unique_ptr<PlaneCollisionQueryd>;
+using PlaneCollisionQueryd_w = ::std::weak_ptr<PlaneCollisionQueryd>;
+using PlaneCollisionQueryd_const_p = ::std::shared_ptr<const PlaneCollisionQueryd>;
+using PlaneCollisionQueryd_const_u = ::std::unique_ptr<const PlaneCollisionQueryd>;
+using PlaneCollisionQueryd_const_w = ::std::weak_ptr<const PlaneCollisionQueryd>;
+
+template <typename T>
 class PlaneErrorFunctionT;
 using PlaneErrorFunction = PlaneErrorFunctionT<float>;
 using PlaneErrorFunctiond = PlaneErrorFunctionT<double>;
@@ -945,25 +1031,6 @@ using ProjectionErrorFunctiond_w = ::std::weak_ptr<ProjectionErrorFunctiond>;
 using ProjectionErrorFunctiond_const_p = ::std::shared_ptr<const ProjectionErrorFunctiond>;
 using ProjectionErrorFunctiond_const_u = ::std::unique_ptr<const ProjectionErrorFunctiond>;
 using ProjectionErrorFunctiond_const_w = ::std::weak_ptr<const ProjectionErrorFunctiond>;
-
-template <typename T>
-class SimdCollisionErrorFunctionT;
-using SimdCollisionErrorFunction = SimdCollisionErrorFunctionT<float>;
-using SimdCollisionErrorFunctiond = SimdCollisionErrorFunctionT<double>;
-
-using SimdCollisionErrorFunction_p = ::std::shared_ptr<SimdCollisionErrorFunction>;
-using SimdCollisionErrorFunction_u = ::std::unique_ptr<SimdCollisionErrorFunction>;
-using SimdCollisionErrorFunction_w = ::std::weak_ptr<SimdCollisionErrorFunction>;
-using SimdCollisionErrorFunction_const_p = ::std::shared_ptr<const SimdCollisionErrorFunction>;
-using SimdCollisionErrorFunction_const_u = ::std::unique_ptr<const SimdCollisionErrorFunction>;
-using SimdCollisionErrorFunction_const_w = ::std::weak_ptr<const SimdCollisionErrorFunction>;
-
-using SimdCollisionErrorFunctiond_p = ::std::shared_ptr<SimdCollisionErrorFunctiond>;
-using SimdCollisionErrorFunctiond_u = ::std::unique_ptr<SimdCollisionErrorFunctiond>;
-using SimdCollisionErrorFunctiond_w = ::std::weak_ptr<SimdCollisionErrorFunctiond>;
-using SimdCollisionErrorFunctiond_const_p = ::std::shared_ptr<const SimdCollisionErrorFunctiond>;
-using SimdCollisionErrorFunctiond_const_u = ::std::unique_ptr<const SimdCollisionErrorFunctiond>;
-using SimdCollisionErrorFunctiond_const_w = ::std::weak_ptr<const SimdCollisionErrorFunctiond>;
 
 template <typename T>
 class SkeletonDerivativeT;
@@ -1089,25 +1156,6 @@ using StateErrorFunctiond_w = ::std::weak_ptr<StateErrorFunctiond>;
 using StateErrorFunctiond_const_p = ::std::shared_ptr<const StateErrorFunctiond>;
 using StateErrorFunctiond_const_u = ::std::unique_ptr<const StateErrorFunctiond>;
 using StateErrorFunctiond_const_w = ::std::weak_ptr<const StateErrorFunctiond>;
-
-template <typename T>
-class TrustRegionQRT;
-using TrustRegionQR = TrustRegionQRT<float>;
-using TrustRegionQRd = TrustRegionQRT<double>;
-
-using TrustRegionQR_p = ::std::shared_ptr<TrustRegionQR>;
-using TrustRegionQR_u = ::std::unique_ptr<TrustRegionQR>;
-using TrustRegionQR_w = ::std::weak_ptr<TrustRegionQR>;
-using TrustRegionQR_const_p = ::std::shared_ptr<const TrustRegionQR>;
-using TrustRegionQR_const_u = ::std::unique_ptr<const TrustRegionQR>;
-using TrustRegionQR_const_w = ::std::weak_ptr<const TrustRegionQR>;
-
-using TrustRegionQRd_p = ::std::shared_ptr<TrustRegionQRd>;
-using TrustRegionQRd_u = ::std::unique_ptr<TrustRegionQRd>;
-using TrustRegionQRd_w = ::std::weak_ptr<TrustRegionQRd>;
-using TrustRegionQRd_const_p = ::std::shared_ptr<const TrustRegionQRd>;
-using TrustRegionQRd_const_u = ::std::unique_ptr<const TrustRegionQRd>;
-using TrustRegionQRd_const_w = ::std::weak_ptr<const TrustRegionQRd>;
 
 template <typename T>
 class VertexNormalErrorFunctionT;
